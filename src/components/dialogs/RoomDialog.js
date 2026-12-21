@@ -84,7 +84,7 @@ function JoinOrCreate({ defaultName, initialCode, busy, error, onCreate, onJoin 
   );
 }
 
-function InRoom({ room, onSetRule, onRematch, onLeave }) {
+function InRoom({ room, onSetRule, onRematch, onLeave, onMakeHost }) {
   const url = useMemo(() => joinUrl(room.code), [room.code]);
   const qr = useMemo(() => {
     try {
@@ -115,7 +115,12 @@ function InRoom({ room, onSetRule, onRematch, onLeave }) {
         </Box>
       </Box>
       <Box sx={{ flex: 1, minWidth: 200 }}>
-        <RoomResults players={room.players} myUid={room.uid} />
+        <RoomResults
+          players={room.players}
+          myUid={room.uid}
+          hostUid={room.data && room.data.hostUid}
+          onMakeHost={room.isHost && onMakeHost ? onMakeHost : undefined}
+        />
         <Divider sx={{ my: 1 }} />
         {room.isHost ? (
           <FormControlLabel
@@ -138,7 +143,7 @@ function InRoom({ room, onSetRule, onRematch, onLeave }) {
 }
 
 export default function RoomDialog(props) {
-  const { open, onClose, room, defaultName, initialCode, busy, error, onCreate, onJoin, onSetRule, onRematch, onLeave } = props;
+  const { open, onClose, room, defaultName, initialCode, busy, error, onCreate, onJoin, onSetRule, onRematch, onLeave, onMakeHost } = props;
   const inRoom = !!(room && room.data);
 
   // Reset the join form each time the dialog opens.
@@ -152,7 +157,7 @@ export default function RoomDialog(props) {
       <DialogTitle>{inRoom ? 'Game room' : 'Play together'}</DialogTitle>
       <DialogContent dividers>
         {inRoom ? (
-          <InRoom room={room} onSetRule={onSetRule} onRematch={onRematch} onLeave={onLeave} />
+          <InRoom room={room} onSetRule={onSetRule} onRematch={onRematch} onLeave={onLeave} onMakeHost={onMakeHost} />
         ) : (
           <JoinOrCreate
             key={key}

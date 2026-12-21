@@ -210,3 +210,67 @@ export const roomErrorMessage = (error) => {
   }
   return 'Something went wrong with the room. Your card works as usual.';
 };
+
+// ---- Host handoff
+
+/** How often a player's app refreshes its entry while it is open. */
+export const HEARTBEAT_MS = 30 * 1000;
+/** A player whose entry is older than this is away (matches firestore.rules). */
+export const STALE_MS = 2 * 60 * 1000;
+
+/**
+ * A Firestore timestamp (or Date, or millis) as milliseconds, or `fallback`
+ * when it is not known yet (a server timestamp still being written).
+ */
+export const timeMillis = (value, fallback = null) => {
+  if (value == null) return fallback;
+  if (typeof value === 'number') return value;
+  if (typeof value.toMillis === 'function') return value.toMillis();
+  if (value instanceof Date) return value.getTime();
+  return fallback;
+};
+
+/**
+ * True when a player's entry hasn't been refreshed for STALE_MS. A missing
+ * entry is stale; an entry whose time is still being written is fresh.
+ */
+export const isStale = (player, now = Date.now(), maxAge = STALE_MS) => {
+  if (!player) return true;
+  const updated = timeMillis(player.updatedAt, null);
+  if (updated === null) return false;
+  return updated < now - maxAge;
+};
+
+/** True when the room's host has left or their app hasn't been seen for STALE_MS. */
+export const isHostAbsent = (room, players = [], now = Date.now()) => {
+  if (!room || !room.hostUid) return false;
+  return isStale(players.find((p) => p.uid === room.hostUid), now);
+};
+
+/** Players by when they joined, earliest first (ties by uid, so every app agrees). */
+const byJoined = (now) => (a, b) => (timeMillis(a.joinedAt, now) - timeMillis(b.joinedAt, now))
+  || String(a.uid).localeCompare(String(b.uid));
+
+/**
+ * Who becomes host when `leavingUid` goes: the earliest-joined active player
+ * still in the room, else the earliest-joined of the rest. null when nobody is left.
+ */
+export const nextHost = (players = [], leavingUid, now = Date.now()) => {
+  const rest = players.filter((p) => p.uid && p.uid !== leavingUid).sort(byJoined(now));
+  const active = rest.filter((p) => !isStale(p, now));
+  const pick = active[0] || rest[0];
+  return pick ? pick.uid : null;
+};
+
+/**
+ * Whether this app should claim host: the host is absent and I am the
+ * earliest-joined active player (so only one app ever tries).
+ */
+export const shouldClaimHost = (room, players = [], myUid, now = Date.now()) => {
+  if (!room || !myUid || room.hostUid === myUid) return false;
+  if (!isHostAbsent(room, players, now)) return false;
+  const candidates = players
+    .filter((p) => p.uid !== room.hostUid && !isStale(p, now))
+    .sort(byJoined(now));
+  return candidates.length > 0 && candidates[0].uid === myUid;
+};

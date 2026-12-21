@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act, within } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import App from './App';
 import { ThemeProvider } from '@mui/material/styles';
@@ -22,7 +22,7 @@ const landscape = () => {
 
 const blankCard = { red: 0, yellow: 0, green: 0, blue: 0 };
 const room = (extra = {}) => ({
-  hostUid: 'host', createdAt: 't', status: 'playing', settings: { is67RuleEnabled: true },
+  hostUid: 'maggie', createdAt: 't', status: 'playing', settings: { is67RuleEnabled: true },
   locks: { red: false, yellow: false, green: false, blue: false }, round: 0, ...extra,
 });
 const otherPlayer = (extra = {}) => ({ name: 'Maggie', score: 12, strikes: 0, card: blankCard, round: 0, ...extra });
@@ -213,4 +213,129 @@ test('a remembered room that is now denied is dropped quietly', async () => {
   await settle();
   expect(screen.queryByTestId('room-players')).not.toBeInTheDocument();
   expect(localStorage.getItem('QwixxRoom')).toBeNull();
+});
+
+// ---- Host handoff
+const at = (ms) => ({ toMillis: () => ms });
+const ago = (s) => at(Date.now() - s * 1000);
+
+/** Brad creates a room; returns its code. */
+const createRoom = async () => {
+  renderApp();
+  await settle();
+  fireEvent.click(screen.getByTestId('RoomIcon'));
+  fireEvent.change(await screen.findByTestId('room-name'), { target: { value: 'Brad' } });
+  fireEvent.click(screen.getByText('Create room'));
+  await settle();
+  return screen.getByTestId('room-code').textContent;
+};
+
+test('the room dialog marks the host; only the host sees "Make host"', async () => {
+  await joinKQWX();
+  const results = screen.getByTestId('room-results');
+  expect(within(results).getByText('Maggie').closest('td')).toHaveTextContent('Maggie👑 host');
+  expect(screen.getAllByTestId('host-label')).toHaveLength(1);
+  expect(screen.queryByText('Make host')).not.toBeInTheDocument();
+});
+
+test('the host makes another player host; the house-rules switch goes with it', async () => {
+  const code = await createRoom();
+  await remote(`rooms/${code}/players/maggie`, otherPlayer({ joinedAt: ago(5), updatedAt: ago(5) }));
+  expect(screen.getByTestId('host-label').closest('td')).toHaveTextContent('Brad');
+  fireEvent.click(screen.getByTestId('make-host-maggie'));
+  await settle();
+  expect(fake.calls).toContainEqual(['updateDoc', `rooms/${code}`, { hostUid: 'maggie' }]);
+  expect(fake.docs.get(`rooms/${code}`).hostUid).toBe('maggie');
+  expect(screen.getByTestId('host-label').closest('td')).toHaveTextContent('Maggie');
+  expect(screen.queryByText('"6-7" rule for this room')).not.toBeInTheDocument();
+  expect(screen.getByText('"6-7" rule: on (set by the host)')).toBeInTheDocument();
+  expect(screen.queryByText('Make host')).not.toBeInTheDocument();
+  expect(screen.queryByText('Rematch')).not.toBeInTheDocument();
+});
+
+test('a host leaving passes the room to the earliest-joined player still there', async () => {
+  const code = await createRoom();
+  await remote(`rooms/${code}/players/late`, otherPlayer({ name: 'Late', joinedAt: ago(10), updatedAt: ago(1) }));
+  await remote(`rooms/${code}/players/early`, otherPlayer({ name: 'Early', joinedAt: ago(60), updatedAt: ago(1) }));
+  fireEvent.click(screen.getByText('Leave room'));
+  await settle();
+  expect(fake.docs.get(`rooms/${code}`).hostUid).toBe('early');
+  expect(fake.docs.has(`rooms/${code}/players/anon-1`)).toBe(false);
+  expect(screen.queryByTestId('room-players')).not.toBeInTheDocument();
+});
+
+test('a host leaving an empty room leaves it as it is', async () => {
+  const code = await createRoom();
+  fireEvent.click(screen.getByText('Leave room'));
+  await settle();
+  expect(fake.docs.get(`rooms/${code}`).hostUid).toBe('anon-1');
+  expect(fake.calls.filter(([name, path, data]) => name === 'updateDoc' && data && 'hostUid' in data)).toEqual([]);
+});
+
+test('a host whose app has been away 2+ minutes is replaced by the earliest-joined active player', async () => {
+  fake.docs.set('rooms/KQWX/players/maggie', otherPlayer({ joinedAt: ago(600), updatedAt: ago(30) }));
+  await joinKQWX();
+  expect(fake.docs.get('rooms/KQWX').hostUid).toBe('maggie');
+  await remote('rooms/KQWX/players/maggie', otherPlayer({ joinedAt: ago(600), updatedAt: ago(180) }));
+  expect(fake.calls).toContainEqual(['transaction.update', 'rooms/KQWX', { hostUid: 'anon-1' }]);
+  expect(fake.docs.get('rooms/KQWX').hostUid).toBe('anon-1');
+  expect(screen.getByText('"6-7" rule for this room')).toBeInTheDocument();
+});
+
+test('an absent host is not claimed by a later joiner while an earlier one is active', async () => {
+  fake.docs.set('rooms/KQWX/players/maggie', otherPlayer({ joinedAt: ago(600), updatedAt: ago(30) }));
+  fake.docs.set('rooms/KQWX/players/bob', otherPlayer({ name: 'Bob', joinedAt: ago(300), updatedAt: ago(5) }));
+  await joinKQWX();
+  await remote('rooms/KQWX/players/maggie', otherPlayer({ joinedAt: ago(600), updatedAt: ago(180) }));
+  expect(fake.calls.filter(([name]) => name === 'transaction.update')).toEqual([]);
+  expect(fake.docs.get('rooms/KQWX').hostUid).toBe('maggie');
+});
+
+test('host writes refused (new rules not published): no crash, the host just stays', async () => {
+  const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+  fake.denyWrite = (path, data) => path === 'rooms/KQWX' && 'hostUid' in data;
+  fake.docs.set('rooms/KQWX/players/maggie', otherPlayer({ joinedAt: ago(600), updatedAt: ago(30) }));
+  await joinKQWX();
+  await remote('rooms/KQWX/players/maggie', otherPlayer({ joinedAt: ago(600), updatedAt: ago(180) }));
+  expect(fake.docs.get('rooms/KQWX').hostUid).toBe('maggie');
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  expect(screen.getByText('"6-7" rule: on (set by the host)')).toBeInTheDocument();
+  fireEvent.click(screen.getByText('Close'));
+  fireEvent.click(screen.getByTestId('red-0'));
+  await settle();
+  expect(screen.getByTestId('room-players')).toHaveTextContent('Amy 1');
+  warn.mockRestore();
+});
+
+test('the app refreshes its entry about every 30 s while visible', async () => {
+  const intervals = [];
+  const realSetInterval = window.setInterval;
+  const spy = jest.spyOn(window, 'setInterval').mockImplementation((cb, ms, ...rest) => {
+    intervals.push({ cb, ms });
+    return realSetInterval(() => {}, 1e9, ...rest);
+  });
+  try {
+    await joinKQWX();
+  } finally {
+    spy.mockRestore();
+  }
+  const beat = intervals.find((t) => t.ms === 30 * 1000);
+  expect(beat).toBeDefined();
+  const beats = () => fake.calls.filter(([name, path, data]) => name === 'updateDoc'
+    && path === 'rooms/KQWX/players/anon-1' && Object.keys(data).join() === 'updatedAt');
+  // let the join's own card write go out first (a pending one already counts as a heartbeat)
+  await act(async () => { await new Promise((r) => setTimeout(r, 800)); });
+  expect(beats()).toHaveLength(0);
+  act(() => beat.cb());
+  await act(async () => { await new Promise((r) => setTimeout(r, 800)); });
+  expect(beats()).toHaveLength(1);
+  // hidden: no write
+  Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+  try {
+    act(() => beat.cb());
+    await act(async () => { await new Promise((r) => setTimeout(r, 800)); });
+    expect(beats()).toHaveLength(1);
+  } finally {
+    delete document.visibilityState;
+  }
 });

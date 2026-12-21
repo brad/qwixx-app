@@ -9,6 +9,7 @@ import {
   updateDoc,
   deleteDoc,
   onSnapshot,
+  runTransaction,
   serverTimestamp,
 } from 'firebase/firestore';
 import { generateRoomCode, blankLocks, cleanName } from '../rooms/logic';
@@ -27,8 +28,12 @@ export function createRooms(db, ensureSignedIn) {
   const playerRef = (code, uid) => doc(db, 'rooms', code, 'players', uid);
   const playersRef = (code) => collection(db, 'rooms', code, 'players');
 
-  // Pending debounced player write: { code, uid, data, timer }
+  // Pending debounced player write: { code, uid, data, timer }. data null is
+  // a heartbeat: only updatedAt is refreshed.
   let pending = null;
+
+  const touchPlayer = (code, uid) => updateDoc(playerRef(code, uid), { updatedAt: serverTimestamp() })
+    .catch((error) => console.warn('Room heartbeat failed:', error));
 
   const writePlayer = (code, uid, data) => setDoc(
     playerRef(code, uid),
@@ -41,7 +46,7 @@ export function createRooms(db, ensureSignedIn) {
     const { code, uid, data, timer } = pending;
     clearTimeout(timer);
     pending = null;
-    return writePlayer(code, uid, data);
+    return data ? writePlayer(code, uid, data) : touchPlayer(code, uid);
   };
 
   const playerData = (name, player) => ({
@@ -100,7 +105,8 @@ export function createRooms(db, ensureSignedIn) {
       onRoom(snapshot.exists() ? snapshot.data() : null);
     }, onError);
     const unsubPlayers = onSnapshot(playersRef(code), (snapshot) => {
-      onPlayers(snapshot.docs.map((d) => ({ uid: d.id, ...d.data() })));
+      // Estimated times for writes still on their way, so a fresh entry never looks stale.
+      onPlayers(snapshot.docs.map((d) => ({ uid: d.id, ...d.data({ serverTimestamps: 'estimate' }) })));
     }, onError);
     return () => {
       unsubRoom();
@@ -119,6 +125,36 @@ export function createRooms(db, ensureSignedIn) {
       timer: setTimeout(() => flush().catch(onWriteError), PLAYER_WRITE_DELAY),
     };
   };
+
+  /**
+   * Heartbeat: refreshes this player's updatedAt through the same debounced
+   * write. A card write already pending refreshes it anyway, so nothing more
+   * is sent then.
+   */
+  const heartbeat = (code, uid) => {
+    if (pending && pending.code === code && pending.uid === uid) return;
+    if (pending) flush().catch(onWriteError);
+    pending = {
+      code,
+      uid,
+      data: null,
+      timer: setTimeout(() => flush().catch(onWriteError), PLAYER_WRITE_DELAY),
+    };
+  };
+
+  /** Host only: hands the room to another player (only hostUid is written). */
+  const makeHost = (code, uid) => updateDoc(roomRef(code), { hostUid: uid });
+
+  /**
+   * Takes over as host when the host is gone. Resolves to true when claimed,
+   * false when someone else already changed the host.
+   */
+  const claimHost = (code, uid, absentHostUid) => runTransaction(db, async (tx) => {
+    const snapshot = await tx.get(roomRef(code));
+    if (!snapshot.exists() || snapshot.data().hostUid !== absentHostUid) return false;
+    tx.update(roomRef(code), { hostUid: uid });
+    return true;
+  });
 
   let onWriteError = (error) => console.error('Room write failed:', error);
 
@@ -140,11 +176,22 @@ export function createRooms(db, ensureSignedIn) {
     locks: blankLocks(),
   });
 
-  /** Leaves the room: this player's entry is removed. */
-  const leave = async (code, uid) => {
+  /**
+   * Leaves the room: this player's entry is removed. A leaving host passes
+   * the room to `nextHostUid` first; if that is refused (rules not published
+   * yet) they still leave.
+   */
+  const leave = async (code, uid, nextHostUid = null) => {
     if (pending && pending.code === code) {
       clearTimeout(pending.timer);
       pending = null;
+    }
+    if (nextHostUid && nextHostUid !== uid) {
+      try {
+        await makeHost(code, nextHostUid);
+      } catch (error) {
+        console.warn('Could not hand the room to the next host:', error);
+      }
     }
     await deleteDoc(playerRef(code, uid));
   };
@@ -161,7 +208,10 @@ export function createRooms(db, ensureSignedIn) {
     join,
     watch,
     updatePlayer,
+    heartbeat,
     flush,
+    makeHost,
+    claimHost,
     setLock,
     setSettings,
     end,

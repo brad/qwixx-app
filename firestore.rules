@@ -63,6 +63,8 @@ service cloud.firestore {
     // rooms/{code}: { hostUid, createdAt, status, settings: { is67RuleEnabled },
     //                 locks: { red, yellow, green, blue }, round }
     // rooms/{code}/players/{uid}: { name, score, strikes, card, round, joinedAt, updatedAt }
+    // hostUid changes only by handoff (the host picks a player in the room) or
+    // claim (a player takes over from a host who left or is away 2+ minutes).
 
     function signedIn() {
       return request.auth != null;
@@ -119,6 +121,23 @@ service cloud.firestore {
       return exists(/databases/$(database)/documents/rooms/$(code)/players/$(request.auth.uid));
     }
 
+    function playerPath(code, uid) {
+      return /databases/$(database)/documents/rooms/$(code)/players/$(uid);
+    }
+
+    // A write that changes nothing about the room but hostUid.
+    function onlyHostChanges() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['hostUid'])
+        && request.resource.data.hostUid is string;
+    }
+
+    // The host has left (no player entry) or their app hasn't refreshed its
+    // entry for 2 minutes (the app's heartbeat runs every 30 s).
+    function hostAbsent(code) {
+      return !exists(playerPath(code, resource.data.hostUid))
+        || get(playerPath(code, resource.data.hostUid)).data.updatedAt < request.time - duration.value(2, 'm');
+    }
+
     match /rooms/{code} {
       // Only by code: no listing or querying rooms.
       allow get: if signedIn();
@@ -138,6 +157,17 @@ service cloud.firestore {
         && isPlayerIn(code)
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['locks'])
         && validLocks(request.resource.data.locks);
+      // Host handoff: the host makes another player in the room host.
+      allow update: if signedIn()
+        && resource.data.hostUid == request.auth.uid
+        && onlyHostChanges()
+        && exists(playerPath(code, request.resource.data.hostUid));
+      // Host claim: a player in the room takes over when the host is gone.
+      allow update: if signedIn()
+        && isPlayerIn(code)
+        && onlyHostChanges()
+        && request.resource.data.hostUid == request.auth.uid
+        && hostAbsent(code);
       allow delete: if false;
 
       match /players/{uid} {
