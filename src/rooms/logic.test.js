@@ -19,11 +19,7 @@ import {
   rankPlayers,
   currentPlayers,
   timeMillis,
-  isStale,
-  isHostAbsent,
   nextHost,
-  shouldClaimHost,
-  STALE_MS,
   loadRoomMembership,
   saveRoomMembership,
   roomErrorMessage,
@@ -227,26 +223,11 @@ describe('host handoff', () => {
     expect(timeMillis({ __serverTimestamp: true }, 2)).toBe(2);
   });
 
-  test('isStale: older than 2 minutes, or missing; a time still being written is fresh', () => {
-    expect(STALE_MS).toBe(120000);
-    expect(isStale(p('a', 600, 119), NOW)).toBe(false);
-    expect(isStale(p('a', 600, 121), NOW)).toBe(true);
-    expect(isStale(undefined, NOW)).toBe(true);
-    expect(isStale(p('a', 600, null), NOW)).toBe(false);
-  });
-
-  test('isHostAbsent: host entry missing or stale', () => {
-    const room = { hostUid: 'h' };
-    expect(isHostAbsent(room, [p('h', 600, 10), p('b', 500, 10)], NOW)).toBe(false);
-    expect(isHostAbsent(room, [p('h', 600, 200), p('b', 500, 10)], NOW)).toBe(true);
-    expect(isHostAbsent(room, [p('b', 500, 10)], NOW)).toBe(true);
-    expect(isHostAbsent(null, [], NOW)).toBe(false);
-  });
-
-  test('nextHost: the earliest-joined remaining player, preferring active ones', () => {
+  test('nextHost: the earliest-joined remaining player', () => {
     const players = [p('h', 900, 1), p('late', 100, 1), p('early', 800, 1), p('mid', 500, 1)];
     expect(nextHost(players, 'h', NOW)).toBe('early');
-    expect(nextHost([p('h', 900, 1), p('early', 800, 500), p('mid', 500, 1)], 'h', NOW)).toBe('mid');
+    // how long ago a player's app was seen doesn't matter, only when they joined
+    expect(nextHost([p('h', 900, 1), p('early', 800, 500), p('mid', 500, 1)], 'h', NOW)).toBe('early');
     expect(nextHost([p('h', 900, 1), p('early', 800, 500)], 'h', NOW)).toBe('early');
     expect(nextHost([p('h', 900, 1)], 'h', NOW)).toBeNull();
     expect(nextHost([], 'h', NOW)).toBeNull();
@@ -254,24 +235,5 @@ describe('host handoff', () => {
 
   test('nextHost: same join time breaks ties by uid, so every app agrees', () => {
     expect(nextHost([p('h', 9, 1), p('zed', 5, 1), p('amy', 5, 1)], 'h', NOW)).toBe('amy');
-  });
-
-  test('shouldClaimHost: only the earliest-joined active player claims an absent host', () => {
-    const stale = [p('h', 900, 300), p('b', 800, 5), p('c', 700, 5)];
-    expect(shouldClaimHost({ hostUid: 'h' }, stale, 'b', NOW)).toBe(true);
-    expect(shouldClaimHost({ hostUid: 'h' }, stale, 'c', NOW)).toBe(false);
-    // b is away too: c is next
-    const bAway = [p('h', 900, 300), p('b', 800, 300), p('c', 700, 5)];
-    expect(shouldClaimHost({ hostUid: 'h' }, bAway, 'c', NOW)).toBe(true);
-    // host gone entirely
-    expect(shouldClaimHost({ hostUid: 'h' }, [p('b', 800, 5)], 'b', NOW)).toBe(true);
-  });
-
-  test('shouldClaimHost: never while the host is fresh, or for the host itself', () => {
-    const fresh = [p('h', 900, 20), p('b', 800, 5)];
-    expect(shouldClaimHost({ hostUid: 'h' }, fresh, 'b', NOW)).toBe(false);
-    expect(shouldClaimHost({ hostUid: 'h' }, [p('h', 900, 300)], 'h', NOW)).toBe(false);
-    expect(shouldClaimHost({ hostUid: 'h' }, [p('h', 900, 300)], 'b', NOW)).toBe(false); // b has no entry
-    expect(shouldClaimHost(null, fresh, 'b', NOW)).toBe(false);
   });
 });

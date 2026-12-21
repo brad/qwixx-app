@@ -272,70 +272,55 @@ test('a host leaving an empty room leaves it as it is', async () => {
   expect(fake.calls.filter(([name, path, data]) => name === 'updateDoc' && data && 'hostUid' in data)).toEqual([]);
 });
 
-test('a host whose app has been away 2+ minutes is replaced by the earliest-joined active player', async () => {
+test('a host whose app has been away for a long time stays host: nobody takes over', async () => {
   fake.docs.set('rooms/KQWX/players/maggie', otherPlayer({ joinedAt: ago(600), updatedAt: ago(30) }));
   await joinKQWX();
+  await remote('rooms/KQWX/players/maggie', otherPlayer({ joinedAt: ago(600), updatedAt: ago(60 * 60) }));
+  await act(async () => { await new Promise((r) => setTimeout(r, 800)); });
   expect(fake.docs.get('rooms/KQWX').hostUid).toBe('maggie');
-  await remote('rooms/KQWX/players/maggie', otherPlayer({ joinedAt: ago(600), updatedAt: ago(180) }));
-  expect(fake.calls).toContainEqual(['transaction.update', 'rooms/KQWX', { hostUid: 'anon-1' }]);
-  expect(fake.docs.get('rooms/KQWX').hostUid).toBe('anon-1');
-  expect(screen.getByText('"6-7" rule for this room')).toBeInTheDocument();
+  expect(fake.calls.filter(([name, path, data]) => path === 'rooms/KQWX' && data && 'hostUid' in data)).toEqual([]);
+  expect(screen.getByTestId('host-label').closest('td')).toHaveTextContent('Maggie');
+  expect(screen.queryByText('"6-7" rule for this room')).not.toBeInTheDocument();
 });
 
-test('an absent host is not claimed by a later joiner while an earlier one is active', async () => {
-  fake.docs.set('rooms/KQWX/players/maggie', otherPlayer({ joinedAt: ago(600), updatedAt: ago(30) }));
-  fake.docs.set('rooms/KQWX/players/bob', otherPlayer({ name: 'Bob', joinedAt: ago(300), updatedAt: ago(5) }));
-  await joinKQWX();
-  await remote('rooms/KQWX/players/maggie', otherPlayer({ joinedAt: ago(600), updatedAt: ago(180) }));
-  expect(fake.calls.filter(([name]) => name === 'transaction.update')).toEqual([]);
-  expect(fake.docs.get('rooms/KQWX').hostUid).toBe('maggie');
-});
-
-test('host writes refused (new rules not published): no crash, the host just stays', async () => {
-  const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
-  fake.denyWrite = (path, data) => path === 'rooms/KQWX' && 'hostUid' in data;
+test('a host whose entry is gone stays host too (no automatic claim)', async () => {
   fake.docs.set('rooms/KQWX/players/maggie', otherPlayer({ joinedAt: ago(600), updatedAt: ago(30) }));
   await joinKQWX();
-  await remote('rooms/KQWX/players/maggie', otherPlayer({ joinedAt: ago(600), updatedAt: ago(180) }));
-  expect(fake.docs.get('rooms/KQWX').hostUid).toBe('maggie');
-  expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-  expect(screen.getByText('"6-7" rule: on (set by the host)')).toBeInTheDocument();
-  fireEvent.click(screen.getByText('Close'));
-  fireEvent.click(screen.getByTestId('red-0'));
-  await settle();
-  expect(screen.getByTestId('room-players')).toHaveTextContent('Amy 1');
-  warn.mockRestore();
-});
-
-test('the app refreshes its entry about every 30 s while visible', async () => {
-  const intervals = [];
-  const realSetInterval = window.setInterval;
-  const spy = jest.spyOn(window, 'setInterval').mockImplementation((cb, ms, ...rest) => {
-    intervals.push({ cb, ms });
-    return realSetInterval(() => {}, 1e9, ...rest);
+  await act(async () => {
+    fake.docs.delete('rooms/KQWX/players/maggie');
+    fake.flush();
   });
+  await settle();
+  expect(fake.docs.get('rooms/KQWX').hostUid).toBe('maggie');
+  expect(fake.calls.filter(([name, path, data]) => path === 'rooms/KQWX' && data && 'hostUid' in data)).toEqual([]);
+});
+
+test('no heartbeat: while in a room the app sets no repeating timer and sends no updatedAt-only writes', async () => {
+  const spy = jest.spyOn(window, 'setInterval');
   try {
     await joinKQWX();
+    expect(spy.mock.calls.filter(([, ms]) => ms === 30 * 1000)).toEqual([]);
   } finally {
     spy.mockRestore();
   }
-  const beat = intervals.find((t) => t.ms === 30 * 1000);
-  expect(beat).toBeDefined();
-  const beats = () => fake.calls.filter(([name, path, data]) => name === 'updateDoc'
-    && path === 'rooms/KQWX/players/anon-1' && Object.keys(data).join() === 'updatedAt');
-  // let the join's own card write go out first (a pending one already counts as a heartbeat)
   await act(async () => { await new Promise((r) => setTimeout(r, 800)); });
-  expect(beats()).toHaveLength(0);
-  act(() => beat.cb());
-  await act(async () => { await new Promise((r) => setTimeout(r, 800)); });
-  expect(beats()).toHaveLength(1);
-  // hidden: no write
-  Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
-  try {
-    act(() => beat.cb());
-    await act(async () => { await new Promise((r) => setTimeout(r, 800)); });
-    expect(beats()).toHaveLength(1);
-  } finally {
-    delete document.visibilityState;
-  }
+  expect(fake.calls.filter(([name, path, data]) => name === 'updateDoc'
+    && path === 'rooms/KQWX/players/anon-1' && Object.keys(data).join() === 'updatedAt')).toEqual([]);
+});
+
+test('a refused handoff (rules not published): no crash, the host just stays', async () => {
+  const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+  const code = await createRoom();
+  fake.denyWrite = (path, data) => path === `rooms/${code}` && 'hostUid' in data;
+  await remote(`rooms/${code}/players/maggie`, otherPlayer({ joinedAt: ago(5), updatedAt: ago(5) }));
+  fireEvent.click(screen.getByTestId('make-host-maggie'));
+  await settle();
+  expect(fake.docs.get(`rooms/${code}`).hostUid).toBe('anon-1');
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  expect(screen.getByText('"6-7" rule for this room')).toBeInTheDocument();
+  fireEvent.click(screen.getByText('Close'));
+  fireEvent.click(screen.getByTestId('red-0'));
+  await settle();
+  expect(screen.getByTestId('room-players')).toHaveTextContent('Brad 1');
+  warn.mockRestore();
 });

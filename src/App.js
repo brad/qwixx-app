@@ -26,8 +26,6 @@ import {
   roomErrorMessage,
   cleanName,
   nextHost,
-  shouldClaimHost,
-  HEARTBEAT_MS,
 } from './rooms/logic';
 import sixSevenSound from './assets/six-seven.wav';
 
@@ -209,7 +207,6 @@ class QuixxScoreCard extends Component {
         this.flushRoom();
       } else {
         this.retryRoom();
-        this.roomHeartbeat();
       }
     };
     window.addEventListener('pagehide', this.handlePageHide);
@@ -709,49 +706,17 @@ class QuixxScoreCard extends Component {
       onPlayers: (players) => this.handlePlayersSnapshot(code, players),
       onError: this.handleRoomError,
     });
-    // While in a room the app says it is still here, so a host who has gone
-    // can be noticed and replaced.
-    this.heartbeatTimer = setInterval(this.roomHeartbeat, HEARTBEAT_MS);
   }
 
   stopWatchingRoom = () => {
-    if (this.heartbeatTimer) {
-      clearInterval(this.heartbeatTimer);
-      this.heartbeatTimer = null;
-    }
     if (this.unwatchRoom) {
       this.unwatchRoom();
       this.unwatchRoom = null;
     }
   }
 
-  /** Refreshes this player's entry (only while the app is visible) and checks on the host. */
-  roomHeartbeat = () => {
-    const { room } = this.state;
-    if (!room || !room.uid || !room.data || !this.cloud || !this.cloud.rooms || this.unmounted) return;
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-    this.cloud.rooms.heartbeat(room.code, room.uid);
-    this.checkHostClaim();
-  }
-
   /** Who takes over as host when I leave, or null when I'm not the host. */
   hostAfterMe = (room) => (room && room.isHost ? nextHost(room.players, room.uid) : null);
-
-  /**
-   * Takes over as host when the host has left or their app has been away for
-   * two minutes and I'm the earliest-joined player still here. Refused writes
-   * (rules not published yet) are ignored: the host just stays as it is.
-   */
-  checkHostClaim = () => {
-    const { room } = this.state;
-    if (!room || !room.uid || !room.data || !this.cloud || !this.cloud.rooms || !this.cloud.rooms.claimHost) return;
-    const now = Date.now();
-    if (!shouldClaimHost(room.data, room.players, room.uid, now)) return;
-    if (this.lastHostClaim && now - this.lastHostClaim < HEARTBEAT_MS) return;
-    this.lastHostClaim = now;
-    this.cloud.rooms.claimHost(room.code, room.uid, room.data.hostUid)
-      .catch((error) => console.warn('Could not take over as host:', error));
-  }
 
   /** Host only: hands the room to another player. */
   handleMakeHost = (uid) => {
@@ -804,7 +769,6 @@ class QuixxScoreCard extends Component {
     if (!room || room.code !== code || this.unmounted) return;
     this.setState(({ room: current }) => ({ room: { ...current, players } }), () => {
       this.checkRoomGameOver();
-      this.checkHostClaim();
     });
   }
 

@@ -48,3 +48,21 @@ jobs:
           firebaseServiceAccount: "${{ secrets.FIREBASE_SERVICE_ACCOUNT_QWIXX_APP_1D335 }}"
           projectId: qwixx-app-1d335
           channelId: live
+
+      # Publish firestore.rules too, so rule changes ship with the app. The key
+      # is written outside the workspace ($RUNNER_TEMP), so it can never be in
+      # the hosting upload, and removed afterwards whatever happens.
+      - name: Deploy Firestore rules
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_QWIXX_APP_1D335 }}
+        run: |
+          set -euo pipefail
+          KEY_FILE="$RUNNER_TEMP/firebase-rules-key.json"
+          umask 077
+          printf '%s' "$FIREBASE_SERVICE_ACCOUNT" > "$KEY_FILE"
+          export GOOGLE_APPLICATION_CREDENTIALS="$KEY_FILE"
+          npx -y firebase-tools@latest deploy --only firestore:rules --project qwixx-app-1d335 --non-interactive
+
+      - name: Remove deploy keys
+        if: always()
+        run: rm -f "$RUNNER_TEMP/firebase-rules-key.json" gha-creds-*.json

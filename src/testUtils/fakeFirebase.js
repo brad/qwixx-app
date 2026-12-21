@@ -168,28 +168,6 @@ export const firestore = {
     applyUpdate(ref.path, data);
     fake.flush();
   }),
-  // Runs at once against the in-memory docs (no contention in tests).
-  runTransaction: fn(async (db, updateFn) => {
-    const writes = [];
-    const tx = {
-      get: async (ref) => {
-        checkAccess(ref.path);
-        return snapshotOf(ref);
-      },
-      update: (ref, data) => {
-        writes.push([ref.path, data]);
-        return tx;
-      },
-    };
-    const result = await updateFn(tx);
-    writes.forEach(([path, data]) => checkWrite(path, data));
-    writes.forEach(([path, data]) => {
-      fake.calls.push(['transaction.update', path, data]);
-      applyUpdate(path, data);
-    });
-    if (writes.length) fake.flush();
-    return result;
-  }),
   deleteDoc: fn(async (ref) => {
     fake.calls.push(['deleteDoc', ref.path]);
     fake.docs.delete(ref.path);

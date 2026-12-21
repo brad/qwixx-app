@@ -143,54 +143,6 @@ test('permission-denied (rules not published) is passed to the caller', async ()
 
 const hostDenied = (path, data) => path === 'rooms/KQWX' && 'hostUid' in data;
 
-test('heartbeat refreshes only updatedAt, through the debounced write', async () => {
-  jest.useFakeTimers();
-  try {
-    fake.docs.set('rooms/KQWX', { hostUid: 'h', round: 0 });
-    fake.docs.set('rooms/KQWX/players/u1', { name: 'Brad', score: 3, updatedAt: 1 });
-    const cloud = startCloud();
-    cloud.rooms.heartbeat('KQWX', 'u1');
-    cloud.rooms.heartbeat('KQWX', 'u1');
-    expect(fake.calls.filter(([name]) => name === 'updateDoc')).toHaveLength(0);
-    jest.advanceTimersByTime(1000);
-    await Promise.resolve();
-    const writes = fake.calls.filter(([name]) => ['updateDoc', 'setDoc'].includes(name));
-    expect(writes).toEqual([['updateDoc', 'rooms/KQWX/players/u1', { updatedAt: { __serverTimestamp: true } }]]);
-    expect(fake.docs.get('rooms/KQWX/players/u1')).toMatchObject({ name: 'Brad', score: 3 });
-    cloud.stop();
-  } finally {
-    jest.useRealTimers();
-  }
-});
-
-test('a heartbeat while a card write is pending adds no write', async () => {
-  jest.useFakeTimers();
-  try {
-    fake.docs.set('rooms/KQWX', { hostUid: 'h', round: 0 });
-    const cloud = startCloud();
-    cloud.rooms.updatePlayer('KQWX', 'u1', 'Brad', { ...player, score: 5 });
-    cloud.rooms.heartbeat('KQWX', 'u1');
-    jest.advanceTimersByTime(1000);
-    await Promise.resolve();
-    const writes = fake.calls.filter(([name]) => ['updateDoc', 'setDoc'].includes(name));
-    expect(writes).toHaveLength(1);
-    expect(writes[0][2]).toMatchObject({ score: 5, updatedAt: { __serverTimestamp: true } });
-    cloud.stop();
-  } finally {
-    jest.useRealTimers();
-  }
-});
-
-test('a heartbeat after leaving (no entry) fails quietly', async () => {
-  const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
-  const cloud = startCloud();
-  cloud.rooms.heartbeat('KQWX', 'gone');
-  await expect(cloud.rooms.flush()).resolves.toBeUndefined();
-  expect(fake.docs.has('rooms/KQWX/players/gone')).toBe(false);
-  warn.mockRestore();
-  cloud.stop();
-});
-
 test('makeHost writes only hostUid', async () => {
   fake.docs.set('rooms/KQWX', { hostUid: 'h', round: 2, status: 'playing' });
   const cloud = startCloud();
@@ -221,18 +173,5 @@ test('leaving still works when the handoff is refused (rules not published)', as
   expect(fake.docs.get('rooms/KQWX').hostUid).toBe('h');
   expect(fake.docs.has('rooms/KQWX/players/h')).toBe(false);
   warn.mockRestore();
-  cloud.stop();
-});
-
-test('claimHost takes over in a transaction, unless the host already changed', async () => {
-  fake.docs.set('rooms/KQWX', { hostUid: 'h', round: 0, status: 'playing' });
-  const cloud = startCloud();
-  await expect(cloud.rooms.claimHost('KQWX', 'b', 'someoneElse')).resolves.toBe(false);
-  expect(fake.docs.get('rooms/KQWX').hostUid).toBe('h');
-  await expect(cloud.rooms.claimHost('KQWX', 'b', 'h')).resolves.toBe(true);
-  expect(fake.docs.get('rooms/KQWX')).toEqual({ hostUid: 'b', round: 0, status: 'playing' });
-  expect(fake.calls.filter(([name]) => name === 'transaction.update')).toEqual([['transaction.update', 'rooms/KQWX', { hostUid: 'b' }]]);
-  fake.denyWrite = hostDenied;
-  await expect(cloud.rooms.claimHost('KQWX', 'c', 'b')).rejects.toMatchObject({ code: 'permission-denied' });
   cloud.stop();
 });

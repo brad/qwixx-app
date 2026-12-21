@@ -39,7 +39,8 @@ Sign-in needs `apiKey`, `authDomain`, `projectId` and `appId`.
    `permission-denied` (games still save on the device).
 
 With the Firebase CLI instead: `firebase deploy --only firestore:rules`
-(uses `firebase.json`).
+(uses `firebase.json`). On Brad's fork the "Deploy to Firebase Hosting"
+workflow publishes the rules after every hosting deploy.
 
 ## Data
 

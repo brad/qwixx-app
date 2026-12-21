@@ -9,7 +9,6 @@ import {
   updateDoc,
   deleteDoc,
   onSnapshot,
-  runTransaction,
   serverTimestamp,
 } from 'firebase/firestore';
 import { generateRoomCode, blankLocks, cleanName } from '../rooms/logic';
@@ -28,12 +27,8 @@ export function createRooms(db, ensureSignedIn) {
   const playerRef = (code, uid) => doc(db, 'rooms', code, 'players', uid);
   const playersRef = (code) => collection(db, 'rooms', code, 'players');
 
-  // Pending debounced player write: { code, uid, data, timer }. data null is
-  // a heartbeat: only updatedAt is refreshed.
+  // Pending debounced player write: { code, uid, data, timer }.
   let pending = null;
-
-  const touchPlayer = (code, uid) => updateDoc(playerRef(code, uid), { updatedAt: serverTimestamp() })
-    .catch((error) => console.warn('Room heartbeat failed:', error));
 
   const writePlayer = (code, uid, data) => setDoc(
     playerRef(code, uid),
@@ -46,7 +41,7 @@ export function createRooms(db, ensureSignedIn) {
     const { code, uid, data, timer } = pending;
     clearTimeout(timer);
     pending = null;
-    return data ? writePlayer(code, uid, data) : touchPlayer(code, uid);
+    return writePlayer(code, uid, data);
   };
 
   const playerData = (name, player) => ({
@@ -126,35 +121,8 @@ export function createRooms(db, ensureSignedIn) {
     };
   };
 
-  /**
-   * Heartbeat: refreshes this player's updatedAt through the same debounced
-   * write. A card write already pending refreshes it anyway, so nothing more
-   * is sent then.
-   */
-  const heartbeat = (code, uid) => {
-    if (pending && pending.code === code && pending.uid === uid) return;
-    if (pending) flush().catch(onWriteError);
-    pending = {
-      code,
-      uid,
-      data: null,
-      timer: setTimeout(() => flush().catch(onWriteError), PLAYER_WRITE_DELAY),
-    };
-  };
-
   /** Host only: hands the room to another player (only hostUid is written). */
   const makeHost = (code, uid) => updateDoc(roomRef(code), { hostUid: uid });
-
-  /**
-   * Takes over as host when the host is gone. Resolves to true when claimed,
-   * false when someone else already changed the host.
-   */
-  const claimHost = (code, uid, absentHostUid) => runTransaction(db, async (tx) => {
-    const snapshot = await tx.get(roomRef(code));
-    if (!snapshot.exists() || snapshot.data().hostUid !== absentHostUid) return false;
-    tx.update(roomRef(code), { hostUid: uid });
-    return true;
-  });
 
   let onWriteError = (error) => console.error('Room write failed:', error);
 
@@ -208,10 +176,8 @@ export function createRooms(db, ensureSignedIn) {
     join,
     watch,
     updatePlayer,
-    heartbeat,
     flush,
     makeHost,
-    claimHost,
     setLock,
     setSettings,
     end,
