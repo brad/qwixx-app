@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, screen, fireEvent, waitFor, act, within } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act, within, cleanup } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import App from './App';
 import { ThemeProvider } from '@mui/material/styles';
@@ -7,6 +7,10 @@ import Theme from './Theme';
 import { fake } from './testUtils/fakeFirebase';
 
 const renderApp = () => render(<ThemeProvider theme={Theme}><App /></ThemeProvider>);
+const cleanupAndRender = () => {
+  cleanup();
+  return renderApp();
+};
 
 const landscape = () => {
   Object.defineProperty(window, 'innerHeight', { writable: true, configurable: true, value: 600 });
@@ -82,7 +86,7 @@ test('creating a room shows its code and QR, and the players panel', async () =>
   const code = screen.getByTestId('room-code').textContent;
   expect(code).toMatch(/^[A-Z]{4}$/);
   expect(screen.getByAltText(`QR code to join room ${code}`).getAttribute('src')).toMatch(/^data:image\/gif;base64,/);
-  expect(screen.getByTestId('room-players')).toHaveTextContent(`${code}Brad 0`);
+  expect(screen.getByTestId('room-players')).toHaveTextContent(`${code}🎲Brad 0`);
   expect(JSON.parse(localStorage.getItem('QwixxRoom'))).toMatchObject({ code, name: 'Brad', round: 0 });
   // the host gets the house-rules switch
   expect(screen.getByText('"6-7" rule for this room')).toBeInTheDocument();
@@ -323,4 +327,154 @@ test('a refused handoff (rules not published): no crash, the host just stays', a
   await settle();
   expect(screen.getByTestId('room-players')).toHaveTextContent('Brad 1');
   warn.mockRestore();
+});
+
+// ---- Turn tracker
+test('creating a room gives the host the first roll: 🎲 by their name and "Your roll"', async () => {
+  const code = await createRoom();
+  expect(fake.docs.get(`rooms/${code}`).turnUid).toBe('anon-1');
+  expect(screen.getByTestId('turn-player')).toHaveTextContent('🎲Brad 0');
+  expect(screen.getByTestId('your-roll')).toHaveTextContent('Your roll');
+  // alone in the room there is nobody to pass to
+  expect(screen.queryByTestId('turn-pass')).not.toBeInTheDocument();
+});
+
+test('the active player passes the dice with "Done"; it moves in join order and wraps around', async () => {
+  const code = await createRoom();
+  fireEvent.click(screen.getByText('Close'));
+  await remote(`rooms/${code}/players/maggie`, otherPlayer({ joinedAt: ago(5), updatedAt: ago(5) }));
+  expect(screen.getByTestId('turn-pass')).toHaveTextContent('Done');
+  fireEvent.click(screen.getByTestId('turn-pass'));
+  await act(async () => { fake.flush(); });
+  await settle();
+  expect(fake.calls).toContainEqual(['updateDoc', `rooms/${code}`, { turnUid: 'maggie' }]);
+  expect(screen.getByTestId('turn-player')).toHaveTextContent('🎲Maggie');
+  expect(screen.queryByTestId('your-roll')).not.toBeInTheDocument();
+  // I'm the host, so I can still move it along (Maggie wandered off)
+  expect(screen.getByTestId('turn-pass')).toHaveTextContent('Next');
+  fireEvent.click(screen.getByTestId('turn-pass'));
+  await act(async () => { fake.flush(); });
+  await settle();
+  expect(fake.docs.get(`rooms/${code}`).turnUid).toBe('anon-1');
+  expect(screen.getByTestId('your-roll')).toBeInTheDocument();
+});
+
+test('a player who is neither rolling nor host sees the 🎲 but no pass control', async () => {
+  fake.docs.set('rooms/KQWX/players/maggie', otherPlayer({ joinedAt: ago(60) }));
+  await joinKQWX();
+  await remote('rooms/KQWX', room({ turnUid: 'maggie' }));
+  fireEvent.click(screen.getByText('Close'));
+  expect(screen.getByTestId('turn-player')).toHaveTextContent('🎲Maggie');
+  expect(screen.queryByTestId('your-roll')).not.toBeInTheDocument();
+  expect(screen.queryByTestId('turn-pass')).not.toBeInTheDocument();
+
+  // when the host passes it to me, I get "Your roll" and "Done"
+  await remote('rooms/KQWX', room({ turnUid: 'anon-1' }));
+  expect(screen.getByTestId('your-roll')).toBeInTheDocument();
+  fireEvent.click(screen.getByTestId('turn-pass'));
+  await act(async () => { fake.flush(); });
+  await settle();
+  expect(fake.docs.get('rooms/KQWX').turnUid).toBe('maggie');
+});
+
+test('an old room with no turnUid works: nobody marked, the host can start the turns', async () => {
+  fake.docs.set('rooms/KQWX/players/maggie', otherPlayer({ joinedAt: ago(60) }));
+  await joinKQWX();
+  fireEvent.click(screen.getByText('Close'));
+  expect(screen.queryByTestId('turn-player')).not.toBeInTheDocument();
+  expect(screen.queryByTestId('turn-pass')).not.toBeInTheDocument();
+  expect(screen.getByTestId('room-players')).toHaveTextContent('Maggie 12');
+});
+
+test('a room with no turn yet: the host\'s "Next" gives the dice to the first player in order', async () => {
+  const code = await createRoom();
+  fireEvent.click(screen.getByText('Close'));
+  await remote(`rooms/${code}/players/maggie`, otherPlayer({ joinedAt: ago(5), updatedAt: ago(5) }));
+  const { turnUid, ...old } = fake.docs.get(`rooms/${code}`);
+  await remote(`rooms/${code}`, old);
+  expect(screen.queryByTestId('turn-player')).not.toBeInTheDocument();
+  fireEvent.click(screen.getByTestId('turn-pass'));
+  await act(async () => { fake.flush(); });
+  await settle();
+  expect(fake.docs.get(`rooms/${code}`).turnUid).toBe('maggie');
+});
+
+test('the active player leaving passes the dice to the next player', async () => {
+  fake.docs.set('rooms/KQWX/players/maggie', otherPlayer({ joinedAt: ago(60) }));
+  fake.docs.set('rooms/KQWX/players/zed', otherPlayer({ name: 'Zed', joinedAt: ago(30) }));
+  await joinKQWX();
+  await remote('rooms/KQWX', room({ turnUid: 'anon-1' }));
+  fireEvent.click(screen.getByText('Leave room'));
+  await settle();
+  // order: maggie, zed, me (joined last): after me comes maggie
+  expect(fake.docs.get('rooms/KQWX').turnUid).toBe('maggie');
+  expect(fake.docs.has('rooms/KQWX/players/anon-1')).toBe(false);
+});
+
+test('rematch: the host rolls first again', async () => {
+  const code = await createRoom();
+  await remote(`rooms/${code}/players/maggie`, otherPlayer({ joinedAt: ago(5), updatedAt: ago(5) }));
+  await remote(`rooms/${code}`, { ...fake.docs.get(`rooms/${code}`), turnUid: 'maggie', status: 'ended' });
+  fireEvent.click(screen.getAllByText('Rematch')[0]);
+  await act(async () => { fake.flush(); });
+  await settle();
+  expect(fake.docs.get(`rooms/${code}`)).toMatchObject({ round: 1, status: 'playing', turnUid: 'anon-1' });
+});
+
+// ---- Host removes a player
+test('the host removes a player after a quick confirm; their dice pass on', async () => {
+  const code = await createRoom();
+  await remote(`rooms/${code}/players/maggie`, otherPlayer({ joinedAt: ago(5), updatedAt: ago(5) }));
+  await remote(`rooms/${code}/players/zed`, otherPlayer({ name: 'Zed', joinedAt: ago(1), updatedAt: ago(1) }));
+  await remote(`rooms/${code}`, { ...fake.docs.get(`rooms/${code}`), turnUid: 'maggie' });
+  fireEvent.click(screen.getByTestId('remove-maggie'));
+  expect(fake.docs.has(`rooms/${code}/players/maggie`)).toBe(true);
+  fireEvent.click(screen.getByTestId('confirm-remove-maggie'));
+  await settle();
+  expect(fake.docs.has(`rooms/${code}/players/maggie`)).toBe(false);
+  // order was me (created the room just now), maggie, zed... by join time: maggie (5s ago), zed (1s), me (now)
+  expect(fake.docs.get(`rooms/${code}`).turnUid).toBe('zed');
+  await act(async () => { fake.flush(); });
+  await settle();
+  expect(screen.getByTestId('room-players')).not.toHaveTextContent('Maggie');
+});
+
+test('only the host sees "Remove"', async () => {
+  await joinKQWX();
+  expect(screen.queryByText('Remove')).not.toBeInTheDocument();
+});
+
+test('a removed player drops back to solo with a message, and a reload does not rejoin', async () => {
+  await joinKQWX();
+  fireEvent.click(screen.getByText('Close'));
+  fireEvent.click(screen.getByTestId('red-0'));
+  await settle();
+  await act(async () => {
+    fake.docs.delete('rooms/KQWX/players/anon-1');
+    fake.flush();
+  });
+  await settle();
+  expect(screen.queryByTestId('room-players')).not.toBeInTheDocument();
+  expect(screen.getByRole('alert')).toHaveTextContent('The host removed you from the room.');
+  expect(localStorage.getItem('QwixxRoom')).toBeNull();
+  // the card write that was waiting never brings me back
+  await act(async () => { await new Promise((r) => setTimeout(r, 800)); });
+  expect(fake.docs.has('rooms/KQWX/players/anon-1')).toBe(false);
+  // solo play carries on
+  fireEvent.click(screen.getByText('Close'));
+  fireEvent.click(screen.getByTestId('red-1'));
+  await waitFor(() => expect(screen.getByTestId('total-score')).toHaveTextContent('3'));
+});
+
+test('a reload after being removed stays solo', async () => {
+  await joinKQWX();
+  await act(async () => {
+    fake.docs.delete('rooms/KQWX/players/anon-1');
+    fake.flush();
+  });
+  await settle();
+  cleanupAndRender();
+  await settle();
+  expect(screen.queryByTestId('room-players')).not.toBeInTheDocument();
+  expect(fake.docs.has('rooms/KQWX/players/anon-1')).toBe(false);
 });

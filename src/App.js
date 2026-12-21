@@ -26,6 +26,9 @@ import {
   roomErrorMessage,
   cleanName,
   nextHost,
+  nextTurn,
+  activeTurn,
+  turnAfterLeaving,
 } from './rooms/logic';
 import sixSevenSound from './assets/six-seven.wav';
 
@@ -286,7 +289,7 @@ class QuixxScoreCard extends Component {
     const { room } = this.state;
     if (!room || !room.uid || !this.cloud || !this.cloud.rooms) return Promise.resolve();
     this.stopWatchingRoom();
-    return this.cloud.rooms.leave(room.code, room.uid, this.hostAfterMe(room))
+    return this.cloud.rooms.leave(room.code, room.uid, this.hostAfterMe(room), this.turnAfterMe(room))
       .catch((error) => console.error('Could not leave the room:', error));
   }
 
@@ -603,6 +606,8 @@ class QuixxScoreCard extends Component {
 
   handleRoomError = (error) => {
     console.error('Room error:', error);
+    // A card write that was on its way when the host removed this player.
+    if (!this.state.room && this.removedFromRoom) return;
     const message = roomErrorMessage(error);
     this.safeSetState(({ room }) => (room ? { room: { ...room, error: message } } : { roomError: message }));
   }
@@ -688,6 +693,8 @@ class QuixxScoreCard extends Component {
       recordedRound: previous ? previous.recordedRound : null,
     });
     this.lastSharedPlayer = null;
+    this.seenSelfInRoom = false;
+    this.removedFromRoom = false;
     this.prevLocks = cardLocks(this.state);
     this.endShownRound = null;
     this.setState({
@@ -717,6 +724,41 @@ class QuixxScoreCard extends Component {
 
   /** Who takes over as host when I leave, or null when I'm not the host. */
   hostAfterMe = (room) => (room && room.isHost ? nextHost(room.players, room.uid) : null);
+
+  /** The turn write when I leave holding the dice ({ turnUid }), else null. */
+  turnAfterMe = (room) => (room && room.data ? turnAfterLeaving(room.data, room.players, room.uid) : null);
+
+  /** The active player passes the dice on; the host may too (someone wandered off). */
+  handlePassTurn = () => {
+    const { room } = this.state;
+    if (!room || !room.data || !this.cloud || !this.cloud.rooms) return;
+    const current = activeTurn(room.data, room.players);
+    if (current !== room.uid && !room.isHost) return;
+    const next = nextTurn(room.players, current);
+    if (!next || next === room.data.turnUid) return;
+    this.cloud.rooms.setTurn(room.code, next).catch(this.handleRoomError);
+  }
+
+  /** Host only: removes another player (the dice pass on if they held them). */
+  handleRemovePlayer = (uid) => {
+    const { room } = this.state;
+    if (!room || !room.isHost || !room.data || !uid || uid === room.uid || !this.cloud || !this.cloud.rooms) return;
+    const turn = turnAfterLeaving(room.data, room.players, uid);
+    this.cloud.rooms.removePlayer(room.code, uid, turn).catch(this.handleRoomError);
+  }
+
+  /** The host removed me: back to solo, and a reload won't rejoin. */
+  handleRemovedFromRoom = () => {
+    this.stopWatchingRoom();
+    if (this.cloud && this.cloud.rooms) this.cloud.rooms.cancel();
+    this.removedFromRoom = true;
+    this.setMembership(null);
+    this.setState({
+      room: null,
+      roomDialogOpen: true,
+      roomError: 'The host removed you from the room.',
+    });
+  }
 
   /** Host only: hands the room to another player. */
   handleMakeHost = (uid) => {
@@ -750,7 +792,7 @@ class QuixxScoreCard extends Component {
       this.prevLocks = cardLocks(blankState);
       this.setState({ ...cloneDeep(blankState) });
     }
-    this.setState(({ room: current }) => ({
+    this.setState(({ room: current }) => (current && current.code === code && this.membership ? {
       room: {
         ...current,
         data,
@@ -758,7 +800,7 @@ class QuixxScoreCard extends Component {
         recorded: this.membership.recordedRound === round,
         error: null,
       },
-    }), () => {
+    } : null), () => {
       this.applyRoomLocks();
       this.checkRoomGameOver();
     });
@@ -767,7 +809,15 @@ class QuixxScoreCard extends Component {
   handlePlayersSnapshot = (code, players) => {
     const { room } = this.state;
     if (!room || room.code !== code || this.unmounted) return;
-    this.setState(({ room: current }) => ({ room: { ...current, players } }), () => {
+    // My entry was there and now is gone: the host removed me. (Leaving
+    // myself stops watching first, so it never gets here.)
+    if (room.uid && players.some((p) => p.uid === room.uid)) {
+      this.seenSelfInRoom = true;
+    } else if (room.uid && this.seenSelfInRoom) {
+      this.handleRemovedFromRoom();
+      return;
+    }
+    this.setState(({ room: current }) => (current && current.code === code ? { room: { ...current, players } } : null), () => {
       this.checkRoomGameOver();
     });
   }
@@ -836,7 +886,7 @@ class QuixxScoreCard extends Component {
     const { room } = this.state;
     this.stopWatchingRoom();
     if (room && room.uid && this.cloud && this.cloud.rooms) {
-      this.cloud.rooms.leave(room.code, room.uid, this.hostAfterMe(room))
+      this.cloud.rooms.leave(room.code, room.uid, this.hostAfterMe(room), this.turnAfterMe(room))
         .catch((error) => console.error('Could not leave the room:', error));
     }
     this.setMembership(null);
@@ -852,7 +902,8 @@ class QuixxScoreCard extends Component {
   handleRematch = () => {
     const { room } = this.state;
     if (!room || !room.isHost || !room.data) return;
-    this.cloud.rooms.rematch(room.code, room.data.round || 0).catch(this.handleRoomError);
+    // The host rolls first in the new game.
+    this.cloud.rooms.rematch(room.code, room.data.round || 0, room.uid).catch(this.handleRoomError);
   }
 
   render() {
@@ -891,6 +942,12 @@ class QuixxScoreCard extends Component {
         },
       ],
     } : room;
+
+    // Whose roll it is (a room's game only; nobody when the game is over).
+    const turnUid = room && room.data && room.data.status !== 'ended'
+      ? activeTurn(room.data, room.players) : null;
+    const canPassTurn = !!(room && room.data && room.data.status !== 'ended'
+      && (turnUid === room.uid || room.isHost) && room.players.length > 1);
 
     if (isPortrait) {
       return <PortraitMode />;
@@ -959,7 +1016,15 @@ class QuixxScoreCard extends Component {
           inRoom={!!room}
         />
 
-        {room && <RoomPlayers code={room.code} players={roomView.players} myUid={room.uid} />}
+        {room && (
+          <RoomPlayers
+            code={room.code}
+            players={roomView.players}
+            myUid={room.uid}
+            turnUid={turnUid}
+            onPass={canPassTurn ? this.handlePassTurn : undefined}
+          />
+        )}
 
         <ThemeProvider theme={this.getDialogTheme(settings.rowColors)}>
         <MemeDisplay open={showMeme} onClose={() => this.setState({ showMeme: false })} />
@@ -999,6 +1064,7 @@ class QuixxScoreCard extends Component {
               onRematch={this.handleRematch}
               onLeave={this.handleLeaveRoom}
               onMakeHost={this.handleMakeHost}
+              onRemovePlayer={this.handleRemovePlayer}
             />
           </Suspense>
         )}

@@ -29,6 +29,7 @@ test('creating a room signs in anonymously and writes the room and its host', as
     settings: { is67RuleEnabled: false },
     locks: { red: false, yellow: false, green: false, blue: false },
     round: 0,
+    turnUid: 'anon-1',
   });
   expect(fake.docs.get(`rooms/${code}/players/anon-1`)).toMatchObject({
     name: 'Brad', score: 0, strikes: 0, round: 0, joinedAt: { __serverTimestamp: true },
@@ -172,6 +173,49 @@ test('leaving still works when the handoff is refused (rules not published)', as
   await cloud.rooms.leave('KQWX', 'h', 'b');
   expect(fake.docs.get('rooms/KQWX').hostUid).toBe('h');
   expect(fake.docs.has('rooms/KQWX/players/h')).toBe(false);
+  warn.mockRestore();
+  cloud.stop();
+});
+
+test('rematch hands the first roll to the given player; setTurn writes only turnUid', async () => {
+  fake.docs.set('rooms/KQWX', { hostUid: 'h', round: 0, status: 'ended', turnUid: 'b' });
+  const cloud = startCloud();
+  await cloud.rooms.rematch('KQWX', 0, 'h');
+  expect(fake.docs.get('rooms/KQWX')).toMatchObject({ round: 1, status: 'playing', turnUid: 'h' });
+  await cloud.rooms.setTurn('KQWX', 'b');
+  await cloud.rooms.setTurn('KQWX', null);
+  expect(fake.calls.filter(([name]) => name === 'updateDoc').slice(-2)).toEqual([
+    ['updateDoc', 'rooms/KQWX', { turnUid: 'b' }],
+    ['updateDoc', 'rooms/KQWX', { turnUid: null }],
+  ]);
+  cloud.stop();
+});
+
+test('leaving with the dice passes them on first; removePlayer does the same for the host', async () => {
+  fake.docs.set('rooms/KQWX', { hostUid: 'h', round: 0, turnUid: 'a' });
+  fake.docs.set('rooms/KQWX/players/a', { name: 'Amy' });
+  fake.docs.set('rooms/KQWX/players/b', { name: 'Bob' });
+  fake.docs.set('rooms/KQWX/players/h', { name: 'Host' });
+  const cloud = startCloud();
+  await cloud.rooms.leave('KQWX', 'a', null, { turnUid: 'b' });
+  expect(fake.docs.get('rooms/KQWX').turnUid).toBe('b');
+  expect(fake.docs.has('rooms/KQWX/players/a')).toBe(false);
+  await cloud.rooms.removePlayer('KQWX', 'b', { turnUid: 'h' });
+  expect(fake.docs.get('rooms/KQWX').turnUid).toBe('h');
+  expect(fake.docs.has('rooms/KQWX/players/b')).toBe(false);
+  await cloud.rooms.removePlayer('KQWX', 'h');
+  expect(fake.docs.get('rooms/KQWX').turnUid).toBe('h');
+  cloud.stop();
+});
+
+test('a refused turn write never stops a leave', async () => {
+  const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+  fake.docs.set('rooms/KQWX', { hostUid: 'h', round: 0, turnUid: 'a' });
+  fake.docs.set('rooms/KQWX/players/a', { name: 'Amy' });
+  fake.denyWrite = (path, data) => path === 'rooms/KQWX' && 'turnUid' in data;
+  const cloud = startCloud();
+  await cloud.rooms.leave('KQWX', 'a', null, { turnUid: 'h' });
+  expect(fake.docs.has('rooms/KQWX/players/a')).toBe(false);
   warn.mockRestore();
   cloud.stop();
 });

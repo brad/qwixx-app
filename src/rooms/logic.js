@@ -239,3 +239,45 @@ export const nextHost = (players = [], leavingUid, now = Date.now()) => {
   const rest = players.filter((p) => p.uid && p.uid !== leavingUid).sort(byJoined(now));
   return rest.length ? rest[0].uid : null;
 };
+
+// ---- Turns (whose roll it is; the room's turnUid, missing means nobody yet)
+
+/** Player uids in turn order: by when they joined (ties by uid), as nextHost. */
+export const turnOrder = (players = [], now = Date.now()) => players
+  .filter((p) => p && p.uid)
+  .sort(byJoined(now))
+  .map((p) => p.uid);
+
+/**
+ * Whose roll comes after `currentUid`, wrapping around, skipping `without`
+ * (players on their way out). When `currentUid` is not in the room (nobody
+ * has the dice yet, or they left without passing), the first player in order.
+ * null when nobody is left.
+ */
+export const nextTurn = (players = [], currentUid = null, { without = [], now = Date.now() } = {}) => {
+  const order = turnOrder(players, now);
+  const eligible = (uid) => !without.includes(uid);
+  const start = order.indexOf(currentUid);
+  if (start < 0) return order.find(eligible) || null;
+  for (let step = 1; step <= order.length; step += 1) {
+    const uid = order[(start + step) % order.length];
+    if (eligible(uid)) return uid;
+  }
+  return null;
+};
+
+/** The room's active player, or null when nobody (still in the room) has the dice. */
+export const activeTurn = (room, players = []) => {
+  const uid = room && room.turnUid;
+  return uid && players.some((p) => p.uid === uid) ? uid : null;
+};
+
+/**
+ * The turn write for `leavingUid` leaving the room (or being removed):
+ * { turnUid } when they hold the dice, so it passes to the next player,
+ * else null (no write).
+ */
+export const turnAfterLeaving = (room, players = [], leavingUid, now = Date.now()) => {
+  if (!room || !leavingUid || room.turnUid !== leavingUid) return null;
+  return { turnUid: nextTurn(players, leavingUid, { without: [leavingUid], now }) };
+};

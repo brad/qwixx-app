@@ -69,6 +69,8 @@ export function createRooms(db, ensureSignedIn) {
         settings: { is67RuleEnabled: Boolean(settings && settings.is67RuleEnabled) },
         locks: blankLocks(),
         round: 0,
+        // The host rolls first.
+        turnUid: user.uid,
       });
       // eslint-disable-next-line no-await-in-loop
       await writePlayer(code, user.uid, {
@@ -137,23 +139,48 @@ export function createRooms(db, ensureSignedIn) {
   /** Host only: marks the room's game as ended. */
   const end = (code) => updateDoc(roomRef(code), { status: 'ended' });
 
-  /** Host only: a new game in the same room, every card reset. */
-  const rematch = (code, round) => updateDoc(roomRef(code), {
+  /** Host only: a new game in the same room, every card reset; `turnUid` rolls first. */
+  const rematch = (code, round, turnUid) => updateDoc(roomRef(code), {
     status: 'playing',
     round: round + 1,
     locks: blankLocks(),
+    ...(turnUid !== undefined ? { turnUid } : {}),
   });
+
+  /** Passes the dice (only turnUid is written; null clears it). */
+  const setTurn = (code, uid) => updateDoc(roomRef(code), { turnUid: uid || null });
+
+  /** A turn write that must not stop a leave or removal (rules not published yet). */
+  const passTurnQuietly = async (code, turn) => {
+    if (!turn) return;
+    try {
+      await setTurn(code, turn.turnUid);
+    } catch (error) {
+      console.warn('Could not pass the turn:', error);
+    }
+  };
+
+  /**
+   * Host only: removes another player from the room. `turn` ({ turnUid }) is
+   * written first when they held the dice.
+   */
+  const removePlayer = async (code, uid, turn = null) => {
+    await passTurnQuietly(code, turn);
+    await deleteDoc(playerRef(code, uid));
+  };
 
   /**
    * Leaves the room: this player's entry is removed. A leaving host passes
    * the room to `nextHostUid` first; if that is refused (rules not published
-   * yet) they still leave.
+   * yet) they still leave. `turn` ({ turnUid }) passes the dice on first
+   * when this player held them.
    */
-  const leave = async (code, uid, nextHostUid = null) => {
+  const leave = async (code, uid, nextHostUid = null, turn = null) => {
     if (pending && pending.code === code) {
       clearTimeout(pending.timer);
       pending = null;
     }
+    await passTurnQuietly(code, turn);
     if (nextHostUid && nextHostUid !== uid) {
       try {
         await makeHost(code, nextHostUid);
@@ -182,6 +209,8 @@ export function createRooms(db, ensureSignedIn) {
     setSettings,
     end,
     rematch,
+    setTurn,
+    removePlayer,
     leave,
     setErrorHandler: (handler) => { onWriteError = handler; },
   };

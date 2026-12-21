@@ -1,4 +1,8 @@
 import {
+  turnOrder,
+  nextTurn,
+  activeTurn,
+  turnAfterLeaving,
   CODE_ALPHABET,
   CODE_LENGTH,
   generateRoomCode,
@@ -235,5 +239,64 @@ describe('host handoff', () => {
 
   test('nextHost: same join time breaks ties by uid, so every app agrees', () => {
     expect(nextHost([p('h', 9, 1), p('zed', 5, 1), p('amy', 5, 1)], 'h', NOW)).toBe('amy');
+  });
+});
+
+describe('turns', () => {
+  const NOW = 1_000_000_000;
+  const ts = (ms) => ({ toMillis: () => ms });
+  const p = (uid, joinedAgoS) => ({ uid, joinedAt: ts(NOW - joinedAgoS * 1000) });
+  // joined: host first, then amy, then bob
+  const players = [p('bob', 10), p('host', 300), p('amy', 100)];
+
+  test('turn order is join order, ties by uid; a write still on its way counts as now', () => {
+    expect(turnOrder(players, NOW)).toEqual(['host', 'amy', 'bob']);
+    expect(turnOrder([p('zed', 5), p('al', 5), { uid: 'new', joinedAt: { __serverTimestamp: true } }], NOW))
+      .toEqual(['al', 'zed', 'new']);
+  });
+
+  test('nextTurn goes in order and wraps around', () => {
+    expect(nextTurn(players, 'host', { now: NOW })).toBe('amy');
+    expect(nextTurn(players, 'amy', { now: NOW })).toBe('bob');
+    expect(nextTurn(players, 'bob', { now: NOW })).toBe('host');
+    expect(nextTurn([p('solo', 1)], 'solo', { now: NOW })).toBe('solo');
+  });
+
+  test('nobody holding the dice (or a departed holder): the first player in order', () => {
+    expect(nextTurn(players, null, { now: NOW })).toBe('host');
+    expect(nextTurn(players, 'gone', { now: NOW })).toBe('host');
+    expect(nextTurn([], 'gone', { now: NOW })).toBeNull();
+  });
+
+  test('departed players are skipped: they are no longer in the list', () => {
+    const afterAmyLeft = players.filter((x) => x.uid !== 'amy');
+    expect(nextTurn(afterAmyLeft, 'host', { now: NOW })).toBe('bob');
+  });
+
+  test('without: skips players on their way out', () => {
+    expect(nextTurn(players, 'host', { without: ['amy'], now: NOW })).toBe('bob');
+    expect(nextTurn(players, 'bob', { without: ['host', 'amy'], now: NOW })).toBe('bob');
+    expect(nextTurn(players, 'bob', { without: ['host', 'amy', 'bob'], now: NOW })).toBeNull();
+  });
+
+  test('activeTurn: turnUid only while that player is in the room; missing turnUid is nobody', () => {
+    expect(activeTurn({ turnUid: 'amy' }, players)).toBe('amy');
+    expect(activeTurn({ turnUid: 'gone' }, players)).toBeNull();
+    expect(activeTurn({}, players)).toBeNull();
+    expect(activeTurn({ turnUid: null }, players)).toBeNull();
+    expect(activeTurn(null, players)).toBeNull();
+  });
+
+  test('the active player leaving passes the dice to the next player', () => {
+    expect(turnAfterLeaving({ turnUid: 'amy' }, players, 'amy', NOW)).toEqual({ turnUid: 'bob' });
+    expect(turnAfterLeaving({ turnUid: 'bob' }, players, 'bob', NOW)).toEqual({ turnUid: 'host' });
+    // the last player leaving clears it
+    expect(turnAfterLeaving({ turnUid: 'x' }, [p('x', 1)], 'x', NOW)).toEqual({ turnUid: null });
+  });
+
+  test('someone else leaving does not touch the turn', () => {
+    expect(turnAfterLeaving({ turnUid: 'amy' }, players, 'bob', NOW)).toBeNull();
+    expect(turnAfterLeaving({}, players, 'bob', NOW)).toBeNull();
+    expect(turnAfterLeaving(null, players, 'bob', NOW)).toBeNull();
   });
 });

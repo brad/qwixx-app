@@ -25,3 +25,25 @@ test('marks the host and offers "Make host" for every other player', () => {
   fireEvent.click(screen.getByTestId('make-host-b'));
   expect(onMakeHost).toHaveBeenCalledWith('b');
 });
+
+test('the host sees "Remove" for every other player, with a quick confirm', () => {
+  const onRemove = jest.fn();
+  render(<RoomResults players={players} myUid="h" hostUid="h" onMakeHost={jest.fn()} onRemove={onRemove} />);
+  expect(screen.queryByTestId('remove-h')).not.toBeInTheDocument();
+  expect(screen.getAllByText('Remove')).toHaveLength(2);
+  fireEvent.click(screen.getByTestId('remove-b'));
+  expect(onRemove).not.toHaveBeenCalled();
+  // asking again: "Keep" backs out
+  fireEvent.click(screen.getByTestId('cancel-remove-b'));
+  expect(screen.queryByTestId('confirm-remove-b')).not.toBeInTheDocument();
+  fireEvent.click(screen.getByTestId('remove-b'));
+  expect(screen.getByTestId('confirm-remove-b')).toHaveTextContent('Remove Bob?');
+  fireEvent.click(screen.getByTestId('confirm-remove-b'));
+  expect(onRemove).toHaveBeenCalledWith('b');
+  expect(onRemove).toHaveBeenCalledTimes(1);
+});
+
+test('no "Remove" without onRemove (other players, end-of-game results)', () => {
+  render(<RoomResults players={players} myUid="me" hostUid="h" />);
+  expect(screen.queryByText('Remove')).not.toBeInTheDocument();
+});
