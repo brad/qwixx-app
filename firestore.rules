@@ -1,7 +1,9 @@
 rules_version = '2';
 
 // Qwixx app: each signed-in user (Google or anonymous) can read and write only
-// their own users/{uid} document and its games. Everything else is denied.
+// their own users/{uid} document and its games. Game rooms (rooms/{code}) can
+// be read by any signed-in user who knows the code; see the rooms section.
+// Everything else is denied.
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -54,6 +56,97 @@ service cloud.firestore {
         allow create, update: if isOwner(uid)
           && gameId.size() <= 128
           && validGame(request.resource.data);
+      }
+    }
+
+    // ---- Game rooms
+    // rooms/{code}: { hostUid, createdAt, status, settings: { is67RuleEnabled },
+    //                 locks: { red, yellow, green, blue }, round }
+    // rooms/{code}/players/{uid}: { name, score, strikes, card, round, joinedAt, updatedAt }
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    // 4 letters, no I, L or O (src/rooms/logic.js CODE_ALPHABET).
+    function validRoomCode(code) {
+      return code.matches('^[A-HJKMNP-Z]{4}$');
+    }
+
+    function validLocks(l) {
+      return l is map
+        && l.keys().hasAll(['red', 'yellow', 'green', 'blue'])
+        && l.keys().hasOnly(['red', 'yellow', 'green', 'blue'])
+        && l.red is bool && l.yellow is bool && l.green is bool && l.blue is bool;
+    }
+
+    function validRoom(d) {
+      return d.keys().hasAll(['hostUid', 'createdAt', 'status', 'settings', 'locks', 'round'])
+        && d.keys().hasOnly(['hostUid', 'createdAt', 'status', 'settings', 'locks', 'round'])
+        && d.hostUid is string
+        && d.createdAt is timestamp
+        && d.status in ['lobby', 'playing', 'ended']
+        && d.settings is map
+        && d.settings.keys().hasAll(['is67RuleEnabled'])
+        && d.settings.keys().hasOnly(['is67RuleEnabled'])
+        && d.settings.is67RuleEnabled is bool
+        && validLocks(d.locks)
+        && d.round is int && d.round >= 0 && d.round <= 100000;
+    }
+
+    // A row's 12 squares as a bit field.
+    function validRowBits(v) {
+      return v is int && v >= 0 && v <= 4095;
+    }
+
+    function validPlayer(d) {
+      return d.keys().hasAll(['name', 'score', 'strikes', 'card', 'round', 'joinedAt', 'updatedAt'])
+        && d.keys().hasOnly(['name', 'score', 'strikes', 'card', 'round', 'joinedAt', 'updatedAt'])
+        && d.name is string && d.name.size() >= 1 && d.name.size() <= 24
+        && d.score is int && d.score >= -20 && d.score <= 400
+        && d.strikes is int && d.strikes >= 0 && d.strikes <= 4
+        && d.card is map
+        && d.card.keys().hasAll(['red', 'yellow', 'green', 'blue'])
+        && d.card.keys().hasOnly(['red', 'yellow', 'green', 'blue'])
+        && validRowBits(d.card.red) && validRowBits(d.card.yellow)
+        && validRowBits(d.card.green) && validRowBits(d.card.blue)
+        && d.round is int && d.round >= 0 && d.round <= 100000
+        && d.joinedAt is timestamp
+        && d.updatedAt is timestamp;
+    }
+
+    function isPlayerIn(code) {
+      return exists(/databases/$(database)/documents/rooms/$(code)/players/$(request.auth.uid));
+    }
+
+    match /rooms/{code} {
+      // Only by code: no listing or querying rooms.
+      allow get: if signedIn();
+      allow list: if false;
+      allow create: if signedIn()
+        && validRoomCode(code)
+        && request.resource.data.hostUid == request.auth.uid
+        && validRoom(request.resource.data);
+      // The host changes settings, status, round (rematch) and locks.
+      allow update: if signedIn()
+        && resource.data.hostUid == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['settings', 'status', 'round', 'locks'])
+        && validRoom(request.resource.data);
+      // Any player in the room changes only the shared locks.
+      allow update: if signedIn()
+        && isPlayerIn(code)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['locks'])
+        && validLocks(request.resource.data.locks);
+      allow delete: if false;
+
+      match /players/{uid} {
+        // Anyone signed in who knows the code sees the players.
+        allow read: if signedIn();
+        allow create, update: if isOwner(uid)
+          && exists(/databases/$(database)/documents/rooms/$(code))
+          && validPlayer(request.resource.data);
+        allow delete: if isOwner(uid);
       }
     }
   }
