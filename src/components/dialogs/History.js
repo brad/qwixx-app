@@ -86,7 +86,7 @@ export default function HistoryDialog(props) {
             </TableHead>
             <TableBody>
               {qwixxHistory.map((row, i) => (
-                <TableRow key={i} hover>
+                <TableRow key={row.id || i} hover>
                   <TableCell sx={compactCell} component="th" scope="row">
                     {new Date(row.date).toLocaleDateString()} {new Date(row.date).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
                   </TableCell>

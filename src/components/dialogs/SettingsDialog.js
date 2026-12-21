@@ -11,6 +11,8 @@ import {
   TextField,
   Typography,
   Divider,
+  Avatar,
+  Box,
 } from '@mui/material';
 import {
   ROW_COLORS,
@@ -117,7 +119,66 @@ function RowColorField({ color, value, onChange, onReset }) {
   );
 }
 
-const SettingsDialog = ({ open, onClose, settings, onSettingsChange }) => {
+/**
+ * Google sign-in for syncing history and settings. Actions apply at once
+ * (not on Save). Not shown when sign-in is unavailable.
+ */
+export function AccountSection({ account, onSignIn, onSignOut }) {
+  if (!account || !account.available) {
+    return null;
+  }
+  const { user, busy, error } = account;
+  const signedIn = user && !user.isAnonymous;
+  const name = signedIn ? (user.displayName || user.email || 'Signed in') : null;
+
+  return (
+    <Box data-testid="account-section" sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+      {signedIn ? (
+        <>
+          <Avatar
+            src={user.photoURL || undefined}
+            alt={name}
+            imgProps={{ referrerPolicy: 'no-referrer' }}
+            sx={{ width: 28, height: 28, fontSize: 14 }}
+          >
+            {name.charAt(0).toUpperCase()}
+          </Avatar>
+          <Typography sx={{ fontSize: 16, flexGrow: 1, minWidth: 0 }} noWrap>
+            {name}
+            <Typography component="span" sx={{ fontSize: 13, color: 'text.secondary', ml: 1 }}>
+              History and settings sync
+            </Typography>
+          </Typography>
+          <Button size="small" onClick={onSignOut} style={smallText}>
+            Sign out
+          </Button>
+        </>
+      ) : (
+        <>
+          <Button
+            variant="outlined"
+            size="small"
+            onClick={onSignIn}
+            disabled={busy}
+            style={smallText}
+          >
+            {busy ? 'Signing in…' : 'Sign in with Google'}
+          </Button>
+          <Typography sx={{ fontSize: 13, color: 'text.secondary' }}>
+            Sync history and settings across devices
+          </Typography>
+        </>
+      )}
+      {error && (
+        <Typography role="alert" sx={{ fontSize: 13, color: 'error.main', width: '100%' }}>
+          {error}
+        </Typography>
+      )}
+    </Box>
+  );
+}
+
+const SettingsDialog = ({ open, onClose, settings, onSettingsChange, account, onSignIn, onSignOut }) => {
   // Edits are kept in a draft and only applied when the user taps Save.
   const [draft, setDraft] = useState(settings);
 
@@ -158,6 +219,16 @@ const SettingsDialog = ({ open, onClose, settings, onSettingsChange }) => {
       <DialogTitle>Settings</DialogTitle>
       <DialogContent dividers>
         <Grid container direction="column" spacing={2}>
+          {account && account.available && (
+            <>
+              <Grid item>
+                <AccountSection account={account} onSignIn={onSignIn} onSignOut={onSignOut} />
+              </Grid>
+              <Grid item>
+                <Divider />
+              </Grid>
+            </>
+          )}
           <Grid item>
             <FormControlLabel
               control={

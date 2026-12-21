@@ -7,6 +7,8 @@ import PortraitMode from './components/PortraitMode';
 import ScoreCard, { cardTotal } from './components/ScoreCard';
 import { EndGameDialog, ResetDialog, HistoryDialog, HistoryViewDialog, SettingsDialog } from './components/dialogs';
 import { loadSettings, saveSettings } from './settings';
+import { loadHistory, saveHistory, newGameId } from './history';
+import { cloudAvailable, startCloud } from './firebase';
 import { buildTheme, buildDialogTheme } from './colors';
 import MemeDisplay from './components/MemeDisplay';
 import sixSevenSound from './assets/six-seven.wav';
@@ -117,6 +119,10 @@ class QuixxScoreCard extends Component {
     isPortrait: false, // Assume landscape initially to prevent flash
     // History entry shown in the read-only view (a parsed copy, never written back)
     viewedGame: null,
+    // Google sign-in and sync. Hidden when Firebase is not configured.
+    account: { available: cloudAvailable(), user: null, busy: false, error: null },
+    // Bumped when the cloud sync rewrites the history, so it is shown again.
+    historyRev: 0,
   };
 
   componentDidMount() {
@@ -173,6 +179,64 @@ class QuixxScoreCard extends Component {
     };
     window.addEventListener('pagehide', this.handlePageHide);
     document.addEventListener('visibilitychange', this.handleVisibilityChange);
+
+    this.startCloud();
+  }
+
+  /** Loads sign-in and sync (a separate chunk) when Firebase is configured. */
+  startCloud = () => {
+    if (!this.state.account.available) {
+      return;
+    }
+    startCloud({
+      getLocalHistory: loadHistory,
+      setLocalHistory: (history) => {
+        if (JSON.stringify(history) !== JSON.stringify(loadHistory())) {
+          saveHistory(history);
+          this.safeSetState(({ historyRev }) => ({ historyRev: historyRev + 1 }));
+        }
+      },
+      getSettings: () => this.state.settings,
+      applySettings: (settings) => {
+        saveSettings(settings);
+        this.safeSetState({ settings });
+      },
+      onUser: (user) => this.setAccount({ user, busy: false }),
+      onError: (error) => this.setAccount({ error, busy: false }),
+    }).then((cloud) => {
+      if (this.unmounted) {
+        if (cloud) cloud.stop();
+        return;
+      }
+      this.cloud = cloud;
+      if (!cloud) {
+        this.setAccount({ available: false });
+      }
+    });
+  }
+
+  safeSetState = (update) => {
+    if (!this.unmounted) {
+      this.setState(update);
+    }
+  }
+
+  setAccount = (changes) => {
+    this.safeSetState(({ account }) => ({ account: { ...account, ...changes } }));
+  }
+
+  handleSignIn = () => {
+    if (!this.cloud) return;
+    this.setAccount({ busy: true, error: null });
+    this.cloud.signInWithGoogle()
+      .then(() => this.setAccount({ busy: false }))
+      .catch((error) => this.setAccount({ busy: false, error: (error && (error.code || error.message)) || 'Sign-in failed' }));
+  }
+
+  handleSignOut = () => {
+    if (!this.cloud) return;
+    this.setAccount({ error: null });
+    this.cloud.signOut().catch((error) => this.setAccount({ error: (error && error.code) || 'Sign-out failed' }));
   }
 
   componentDidUpdate() {
@@ -193,6 +257,10 @@ class QuixxScoreCard extends Component {
   }
 
   componentWillUnmount() {
+    this.unmounted = true;
+    if (this.cloud) {
+      this.cloud.stop();
+    }
     if (this.removeOrientationListener) {
       this.removeOrientationListener();
     }
@@ -380,6 +448,9 @@ class QuixxScoreCard extends Component {
   handleSettingsChange = (settings) => {
     this.setState({ settings });
     saveSettings(settings);
+    if (this.cloud) {
+      this.cloud.saveSettings(settings);
+    }
   };
 
   handleDelete = (i) => {
@@ -387,8 +458,11 @@ class QuixxScoreCard extends Component {
     if (window.confirm('Are you sure you want to delete the record?'))
     {
       var history = this.getQwixxHistory().reverse();
-      history.splice(i, 1);
+      const [removed] = history.splice(i, 1);
       this.setQwixxHistory(history.reverse());
+      if (removed && this.cloud) {
+        this.cloud.deleteGame(removed.id);
+      }
       // Cause the dialog to refresh
       this.setState({historyDialogOpen: true});
     }
@@ -403,8 +477,9 @@ class QuixxScoreCard extends Component {
     this.setState({ viewedGame: history[i] || null });
   }
 
-  getQwixxHistory = () => JSON.parse(localStorage.getItem('QuixxHistory') || '[]');
-  setQwixxHistory = (history) => localStorage.setItem("QuixxHistory", JSON.stringify(history));
+  /** Finished games, oldest first, each with an id. */
+  getQwixxHistory = () => loadHistory();
+  setQwixxHistory = (history) => saveHistory(history);
 
   render() {
     const { classes } = this.props;
@@ -424,6 +499,7 @@ class QuixxScoreCard extends Component {
       settings,
       showMeme,
       viewedGame,
+      account,
     } = this.state;
 
     if (isPortrait) {
@@ -442,13 +518,20 @@ class QuixxScoreCard extends Component {
     const handleRecordScore = (e, won) => {
       this.setState({endGameDialogOpen: false});
       const scores = this.getQwixxHistory();
-      scores.push({
+      const { account: _account, historyRev: _historyRev, ...cardState } = this.state;
+      const record = {
+        'id': newGameId(),
         'date': (new Date()).toISOString(),
         'score': getTotalScore(),
         'won': won,
-        'state': cloneDeep({ ...this.state, viewedGame: null }),
-      });
+        'state': cloneDeep({ ...cardState, viewedGame: null }),
+      };
+      scores.push(record);
+      // Always kept on the device; also saved to the account when signed in.
       this.setQwixxHistory(scores);
+      if (this.cloud) {
+        this.cloud.recordGame(record);
+      }
       this.handleReset();
     };
 
@@ -481,6 +564,9 @@ class QuixxScoreCard extends Component {
           onClose={() => this.setState({settingsDialogOpen: false})}
           settings={settings}
           onSettingsChange={this.handleSettingsChange}
+          account={account}
+          onSignIn={this.handleSignIn}
+          onSignOut={this.handleSignOut}
         />
 
         <EndGameDialog

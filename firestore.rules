@@ -1,0 +1,60 @@
+rules_version = '2';
+
+// Qwixx app: each signed-in user (Google or anonymous) can read and write only
+// their own users/{uid} document and its games. Everything else is denied.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isOwner(uid) {
+      return request.auth != null && request.auth.uid == uid;
+    }
+
+    function isNullableString(value, maxSize) {
+      return value == null || (value is string && value.size() <= maxSize);
+    }
+
+    // users/{uid}: { settings: { is67RuleEnabled, rowColors }, updatedAt }
+    function validSettings(s) {
+      return s is map
+        && s.keys().hasOnly(['is67RuleEnabled', 'rowColors'])
+        && (!('is67RuleEnabled' in s) || s.is67RuleEnabled is bool)
+        && (!('rowColors' in s) || (
+          s.rowColors is map
+          && s.rowColors.keys().hasOnly(['red', 'yellow', 'green', 'blue'])
+          && isNullableString(s.rowColors.get('red', null), 7)
+          && isNullableString(s.rowColors.get('yellow', null), 7)
+          && isNullableString(s.rowColors.get('green', null), 7)
+          && isNullableString(s.rowColors.get('blue', null), 7)
+        ));
+    }
+
+    function validUser(d) {
+      return d.keys().hasOnly(['settings', 'updatedAt'])
+        && (!('settings' in d) || validSettings(d.settings))
+        && (!('updatedAt' in d) || d.updatedAt is timestamp);
+    }
+
+    // users/{uid}/games/{gameId}: { date, score, won, state (JSON), updatedAt }
+    function validGame(d) {
+      return d.keys().hasAll(['date', 'score', 'won', 'state', 'updatedAt'])
+        && d.keys().hasOnly(['date', 'score', 'won', 'state', 'updatedAt'])
+        && d.date is string && d.date.size() <= 64
+        && d.score is int && d.score >= -20 && d.score <= 400
+        && d.won is bool
+        && d.state is string && d.state.size() <= 100000
+        && d.updatedAt is timestamp;
+    }
+
+    match /users/{uid} {
+      allow read, delete: if isOwner(uid);
+      allow create, update: if isOwner(uid) && validUser(request.resource.data);
+
+      match /games/{gameId} {
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid)
+          && gameId.size() <= 128
+          && validGame(request.resource.data);
+      }
+    }
+  }
+}
