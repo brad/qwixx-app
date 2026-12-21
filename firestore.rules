@@ -61,12 +61,16 @@ service cloud.firestore {
 
     // ---- Game rooms
     // rooms/{code}: { hostUid, createdAt, status, settings: { is67RuleEnabled },
-    //                 locks: { red, yellow, green, blue }, round, turnUid }
+    //                 locks: { red, yellow, green, blue }, round, turnUid, roll }
     // rooms/{code}/players/{uid}: { name, score, strikes, card, round, joinedAt, updatedAt }
     // hostUid changes only by handoff: the host picks a player in the room
     // (the app also does this when the host leaves). Nobody takes it over.
     // turnUid (optional; missing means null) is whose roll it is: any player
     // in the room may pass it to a player in the room, or clear it.
+    // roll (optional; missing means none) is the dice sent for this turn:
+    // { w1, w2, red, yellow, green, blue, by, at }, colors null for locked
+    // rows. Only the player whose turn it is (or the host) sends it, written
+    // alone and marked with that player's uid; passing the turn clears it.
 
     function signedIn() {
       return request.auth != null;
@@ -84,9 +88,29 @@ service cloud.firestore {
         && l.red is bool && l.yellow is bool && l.green is bool && l.blue is bool;
     }
 
+    function validDie(v) {
+      return v is int && v >= 1 && v <= 6;
+    }
+
+    function validColorDie(v) {
+      return v == null || validDie(v);
+    }
+
+    function validRoll(r) {
+      return r == null || (r is map
+        && r.keys().hasAll(['w1', 'w2', 'red', 'yellow', 'green', 'blue', 'by', 'at'])
+        && r.keys().hasOnly(['w1', 'w2', 'red', 'yellow', 'green', 'blue', 'by', 'at'])
+        && validDie(r.w1) && validDie(r.w2)
+        && validColorDie(r.red) && validColorDie(r.yellow)
+        && validColorDie(r.green) && validColorDie(r.blue)
+        && r.by is string && r.by.size() <= 128
+        && r.at is int);
+    }
+
     function validRoom(d) {
       return d.keys().hasAll(['hostUid', 'createdAt', 'status', 'settings', 'locks', 'round'])
-        && d.keys().hasOnly(['hostUid', 'createdAt', 'status', 'settings', 'locks', 'round', 'turnUid'])
+        && d.keys().hasOnly(['hostUid', 'createdAt', 'status', 'settings', 'locks', 'round', 'turnUid', 'roll'])
+        && validRoll(d.get('roll', null))
         && d.hostUid is string
         && (!('turnUid' in d) || d.turnUid == null || d.turnUid is string)
         && d.createdAt is timestamp
@@ -134,9 +158,29 @@ service cloud.firestore {
         && request.resource.data.hostUid is string;
     }
 
-    // A write that changes nothing about the room but turnUid.
+    // A write that changes nothing about the room but turnUid (clearing the
+    // roll with it; the roll is never cleared on its own here).
     function onlyTurnChanges() {
-      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['turnUid']);
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['turnUid', 'roll'])
+        && request.resource.data.diff(resource.data).affectedKeys().hasAny(['turnUid'])
+        && rollClearedOrKept();
+    }
+
+    // roll unchanged or cleared.
+    function rollClearedOrKept() {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(['roll'])
+        || request.resource.data.roll == null;
+    }
+
+    // The dice for the current turn, by its player or the host (only roll is written).
+    function validRollWrite() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['roll'])
+        && (request.auth.uid == resource.data.get('turnUid', null)
+            || request.auth.uid == resource.data.hostUid)
+        && validRoll(request.resource.data.roll)
+        && (request.resource.data.roll == null
+            || (resource.data.get('turnUid', null) != null
+                && request.resource.data.roll.by == resource.data.turnUid));
     }
 
     // turnUid unchanged, cleared, or passed to a player in the room.
@@ -156,13 +200,19 @@ service cloud.firestore {
         && request.resource.data.hostUid == request.auth.uid
         && validRoom(request.resource.data)
         && request.resource.data.get('turnUid', null) in [null, request.auth.uid];
-      // The host changes settings, status, round (rematch), locks and the turn.
+      // The host changes settings, status, round (rematch), locks and the
+      // turn (clearing the roll).
       allow update: if signedIn()
         && resource.data.hostUid == request.auth.uid
         && request.resource.data.diff(resource.data).affectedKeys()
-             .hasOnly(['settings', 'status', 'round', 'locks', 'turnUid'])
+             .hasOnly(['settings', 'status', 'round', 'locks', 'turnUid', 'roll'])
+        && rollClearedOrKept()
         && validRoom(request.resource.data)
         && validTurnChange(code);
+      // The player whose turn it is (or the host) sends the dice.
+      allow update: if signedIn()
+        && isPlayerIn(code)
+        && validRollWrite();
       // Any player in the room changes only the shared locks.
       allow update: if signedIn()
         && isPlayerIn(code)

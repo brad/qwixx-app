@@ -144,11 +144,20 @@ export function createRooms(db, ensureSignedIn) {
     status: 'playing',
     round: round + 1,
     locks: blankLocks(),
+    roll: null,
     ...(turnUid !== undefined ? { turnUid } : {}),
   });
 
-  /** Passes the dice (only turnUid is written; null clears it). */
-  const setTurn = (code, uid) => updateDoc(roomRef(code), { turnUid: uid || null });
+  /** Passes the dice (turnUid; null clears it). The last roll goes with it. */
+  const setTurn = (code, uid) => updateDoc(roomRef(code), { turnUid: uid || null, roll: null });
+
+  /**
+   * The roller (or the host) sends this turn's dice: { w1, w2, red, yellow,
+   * green, blue } with colors of locked rows null. Only `roll` is written.
+   */
+  const setRoll = (code, byUid, dice) => updateDoc(roomRef(code), {
+    roll: { ...dice, by: byUid, at: Date.now() },
+  });
 
   /** A turn write that must not stop a leave or removal (rules not published yet). */
   const passTurnQuietly = async (code, turn) => {
@@ -210,6 +219,7 @@ export function createRooms(db, ensureSignedIn) {
     end,
     rematch,
     setTurn,
+    setRoll,
     removePlayer,
     leave,
     setErrorHandler: (handler) => { onWriteError = handler; },

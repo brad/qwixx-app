@@ -177,17 +177,30 @@ test('leaving still works when the handoff is refused (rules not published)', as
   cloud.stop();
 });
 
-test('rematch hands the first roll to the given player; setTurn writes only turnUid', async () => {
+test('rematch hands the first roll to the given player; setTurn writes turnUid and clears the roll', async () => {
   fake.docs.set('rooms/KQWX', { hostUid: 'h', round: 0, status: 'ended', turnUid: 'b' });
   const cloud = startCloud();
   await cloud.rooms.rematch('KQWX', 0, 'h');
-  expect(fake.docs.get('rooms/KQWX')).toMatchObject({ round: 1, status: 'playing', turnUid: 'h' });
+  expect(fake.docs.get('rooms/KQWX')).toMatchObject({ round: 1, status: 'playing', turnUid: 'h', roll: null });
   await cloud.rooms.setTurn('KQWX', 'b');
   await cloud.rooms.setTurn('KQWX', null);
   expect(fake.calls.filter(([name]) => name === 'updateDoc').slice(-2)).toEqual([
-    ['updateDoc', 'rooms/KQWX', { turnUid: 'b' }],
-    ['updateDoc', 'rooms/KQWX', { turnUid: null }],
+    ['updateDoc', 'rooms/KQWX', { turnUid: 'b', roll: null }],
+    ['updateDoc', 'rooms/KQWX', { turnUid: null, roll: null }],
   ]);
+  cloud.stop();
+});
+
+test('setRoll writes only the roll, marked with the roller and a time', async () => {
+  fake.docs.set('rooms/KQWX', { hostUid: 'h', round: 0, status: 'playing', turnUid: 'b' });
+  const cloud = startCloud();
+  const dice = { w1: 1, w2: 2, red: 3, yellow: null, green: 5, blue: 6 };
+  await cloud.rooms.setRoll('KQWX', 'b', dice);
+  const [, path, data] = fake.calls.filter(([name]) => name === 'updateDoc').pop();
+  expect(path).toBe('rooms/KQWX');
+  expect(Object.keys(data)).toEqual(['roll']);
+  expect(data.roll).toEqual({ ...dice, by: 'b', at: expect.any(Number) });
+  expect(Number.isInteger(data.roll.at)).toBe(true);
   cloud.stop();
 });
 
