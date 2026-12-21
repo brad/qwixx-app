@@ -154,6 +154,11 @@ function StrikesRow(props) {
                 <Grid item xs={1} key='settings' className={classes.iconContainer} data-testid="SettingsIcon" onClick={onSettings} aria-label="Settings">
                   <FontAwesomeIcon icon={faCog} className={clsx(classes.icon, classes.settings)} />
                 </Grid>
+                {onRoom ? (
+                  <Grid item xs={1} key='room' className={classes.iconContainer} data-testid="RoomIcon" onClick={onRoom} aria-label="Game room">
+                    <FontAwesomeIcon icon={faUsers} className={classes.icon} style={inRoom ? { color: '#8fd18f' } : undefined} />
+                  </Grid>
+                ) : null}
                 <Grid item xs={1} key='3' className={classes.movesContainer}>
                   <div onClick={onClickUndo} data-testid="undo" className={clsx(
                     classes.moves,
@@ -169,13 +174,7 @@ function StrikesRow(props) {
                 </Grid>
               </>
             )}
-          {!readOnly && onRoom ? (
-            <Grid item xs={1} key='5' className={classes.iconContainer} data-testid="RoomIcon" onClick={onRoom} aria-label="Game room">
-              <FontAwesomeIcon icon={faUsers} className={classes.icon} style={inRoom ? { color: '#8fd18f' } : undefined} />
-            </Grid>
-          ) : (
-            <Grid item xs={1} key='5'></Grid>
-          )}
+          {readOnly || !onRoom ? <Grid item xs={1} key='5'></Grid> : null}
           <Grid item xs={1} key='6'></Grid>
           {strikes.map((strike, i) => (
             <Grid item xs
