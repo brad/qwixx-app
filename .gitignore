@@ -25,3 +25,5 @@ yarn-error.log*
 .lh
 .tool-versions
 .vscode
+
+gha-creds-*.json
