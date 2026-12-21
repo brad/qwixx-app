@@ -10,7 +10,7 @@
 
 const defaultConfig = {
   apiKey: 'AIzaSyBLM3UV1CrRmk4MIZiJLNLCJy6R5XxeKmY',
-  authDomain: 'qwixx-app-1d335.firebaseapp.com',
+  authDomain: 'qwixx.happylittlecodes.com', // custom auth domain (Firebase Hosting); was qwixx-app-1d335.firebaseapp.com
   projectId: 'qwixx-app-1d335',
   storageBucket: 'qwixx-app-1d335.firebasestorage.app',
   messagingSenderId: '766804627771',
