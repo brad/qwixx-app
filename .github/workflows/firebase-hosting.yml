@@ -36,6 +36,12 @@ jobs:
       - name: Build
         run: npm run build
 
+      # firebase-tools 16 needs Node 22+; the app itself builds on Node 20.
+      - name: Set up Node 22 for the Firebase CLI
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - name: Deploy to Firebase Hosting (live)
         uses: FirebaseExtended/action-hosting-deploy@v0
         with:
