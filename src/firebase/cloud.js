@@ -31,6 +31,7 @@ import {
 } from 'firebase/firestore';
 import { mergeHistory, toGameDoc, fromGameDoc } from '../history';
 import { sanitizeRowColors, defaultSettings } from '../settings';
+import { createRooms } from './rooms';
 
 const SYNC_KEY = 'QwixxCloudSync';
 
@@ -216,6 +217,14 @@ export function start(config, handlers) {
     }
   });
 
+  /** Signs in anonymously unless someone is (or is being restored as) signed in. */
+  const ensureSignedIn = async () => {
+    if (auth.authStateReady) await auth.authStateReady();
+    return auth.currentUser || (await signInAnonymously(auth)).user;
+  };
+
+  const rooms = createRooms(db, ensureSignedIn);
+
   return {
     /** Google sign-in: popup, or a full-page redirect where popups don't work. */
     signInWithGoogle: async () => {
@@ -238,7 +247,10 @@ export function start(config, handlers) {
     signOut: () => signOut(auth),
 
     /** Signs in anonymously unless someone is signed in (for game rooms). */
-    ensureSignedIn: async () => auth.currentUser || (await signInAnonymously(auth)).user,
+    ensureSignedIn,
+
+    /** Game rooms (see ./rooms). */
+    rooms,
 
     /** Saves a finished game to Firestore when signed in. */
     recordGame: (record) => {
@@ -264,6 +276,7 @@ export function start(config, handlers) {
     },
 
     stop: () => {
+      rooms.cancel();
       stopSession();
       unsubscribeAuth();
     },

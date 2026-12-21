@@ -13,7 +13,9 @@ export const fake = {
   nextUser: null, // who signInWithPopup signs in
   popupError: null, // error signInWithPopup throws, if set
   calls: [], // [name, ...args] for setDoc / deleteDoc / sign-in calls
+  deny: null, // RegExp: reads and writes of matching paths fail with permission-denied
   reset() {
+    this.deny = null;
     this.docs = new Map();
     this.currentUser = null;
     this.nextUser = null;
@@ -30,6 +32,12 @@ export const fake = {
   flush() {
     listeners.snapshots.forEach((l) => l.emit());
   },
+};
+
+const checkAccess = (path) => {
+  if (fake.deny && fake.deny.test(path)) {
+    throw Object.assign(new Error('Missing or insufficient permissions.'), { code: 'permission-denied' });
+  }
 };
 
 const isUnder = (path, collectionPath) =>
@@ -53,6 +61,7 @@ export const auth = {
     get currentUser() {
       return fake.currentUser;
     },
+    authStateReady: async () => {},
   })),
   GoogleAuthProvider,
   onAuthStateChanged: fn((authInstance, cb) => {
@@ -73,6 +82,7 @@ export const auth = {
   }),
   getRedirectResult: fn(async () => null),
   signInAnonymously: fn(async () => {
+    fake.calls.push(['signInAnonymously']);
     const user = { uid: 'anon-1', isAnonymous: true };
     fake.setUser(user);
     return { user };
@@ -115,9 +125,33 @@ export const firestore = {
   doc: fn((db, ...segments) => ({ type: 'doc', path: segments.join('/') })),
   serverTimestamp: fn(() => SERVER_TIMESTAMP),
   setDoc: fn(async (ref, data, options) => {
+    checkAccess(ref.path);
     fake.calls.push(['setDoc', ref.path, data]);
     const base = options && options.merge ? (fake.docs.get(ref.path) || {}) : {};
     fake.docs.set(ref.path, { ...base, ...data });
+    fake.flush();
+  }),
+  getDoc: fn(async (ref) => {
+    checkAccess(ref.path);
+    return snapshotOf(ref);
+  }),
+  // Supports dotted field paths ('locks.red') like the real updateDoc.
+  updateDoc: fn(async (ref, data) => {
+    checkAccess(ref.path);
+    fake.calls.push(['updateDoc', ref.path, data]);
+    const current = fake.docs.get(ref.path);
+    if (current === undefined) throw Object.assign(new Error('No document to update'), { code: 'not-found' });
+    const next = JSON.parse(JSON.stringify(current));
+    Object.entries(data).forEach(([key, value]) => {
+      const parts = key.split('.');
+      let target = next;
+      parts.slice(0, -1).forEach((part) => {
+        if (!target[part] || typeof target[part] !== 'object') target[part] = {};
+        target = target[part];
+      });
+      target[parts[parts.length - 1]] = value;
+    });
+    fake.docs.set(ref.path, next);
     fake.flush();
   }),
   deleteDoc: fn(async (ref) => {
@@ -125,7 +159,11 @@ export const firestore = {
     fake.docs.delete(ref.path);
     fake.flush();
   }),
-  onSnapshot: fn((ref, onNext) => {
+  onSnapshot: fn((ref, onNext, onError) => {
+    if (fake.deny && fake.deny.test(ref.path)) {
+      Promise.resolve().then(() => onError && onError(Object.assign(new Error('denied'), { code: 'permission-denied' })));
+      return () => {};
+    }
     const listener = { emit: () => onNext(snapshotOf(ref)) };
     listeners.snapshots.add(listener);
     Promise.resolve().then(() => {
