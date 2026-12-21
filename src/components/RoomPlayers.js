@@ -1,5 +1,6 @@
 import React from 'react';
 import { rankPlayers } from '../rooms/logic';
+import { DICE, DIE_FACE } from '../rooms/turn';
 
 const panel = {
   position: 'fixed',
@@ -48,13 +49,26 @@ const passButton = {
   pointerEvents: 'auto',
 };
 
+const rollStyle = {
+  marginLeft: 8,
+  flexShrink: 0,
+  letterSpacing: 0.5,
+};
+
+/** The roll in one short line: ⚪3 ⚪4 🔴2 🟡6 🟢1 🔵5 (locked colors left out). */
+export const rollText = (roll) => DICE
+  .filter((k) => Number.isInteger(roll[k]))
+  .map((k) => `${DIE_FACE[k]}${roll[k]}`)
+  .join(' ');
+
 /**
  * Unobtrusive one-line list of the room's players and their totals. 🎲 marks
  * whose roll it is (`turnUid`); on that player's phone a "Your roll" tag and
  * a "Done" button show. With `onPass` but not my roll (the host), a "Next"
- * button moves the dice along.
+ * button moves the dice along. `roll` (the dice sent this turn) shows for
+ * everyone; `onDice` gives the roller a button that opens the dice tray.
  */
-export default function RoomPlayers({ code, players = [], myUid, turnUid = null, onPass }) {
+export default function RoomPlayers({ code, players = [], myUid, turnUid = null, onPass, roll = null, onDice }) {
   const ranked = rankPlayers(players);
   const myTurn = !!turnUid && turnUid === myUid;
   return (
@@ -72,7 +86,13 @@ export default function RoomPlayers({ code, players = [], myUid, turnUid = null,
           </span>
         ))}
       </span>
+      {roll && <span style={rollStyle} data-testid="room-roll" aria-label="This turn's dice">{rollText(roll)}</span>}
       {myTurn && <span style={yourRoll} data-testid="your-roll">Your roll</span>}
+      {onDice && (
+        <button type="button" style={passButton} onClick={onDice} data-testid="dice-open">
+          {roll ? 'Edit 🎲' : 'Enter 🎲'}
+        </button>
+      )}
       {onPass && (
         <button
           type="button"

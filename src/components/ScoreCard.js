@@ -58,6 +58,9 @@ export default function ScoreCard(props) {
     onSettings = noop,
     onRoom = null,
     inRoom = false,
+    // Game rooms: { color: { index: 'white' | 'color' } } and { color, index, at }.
+    highlights = null,
+    shake = null,
   } = props;
   const {
     moves = [],
@@ -79,6 +82,8 @@ export default function ScoreCard(props) {
           reverse={reverse}
           row={card[color]}
           dieRemoved={!!disabledDice[die]}
+          highlights={readOnly || !highlights ? null : highlights[color]}
+          shake={!readOnly && shake && shake.color === color ? shake : null}
         />
       ))}
       <StrikesRow

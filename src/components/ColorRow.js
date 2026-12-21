@@ -4,6 +4,7 @@ import { Grid } from '@mui/material';
 import OpenLockIcon from '@mui/icons-material/LockOpenOutlined';
 import LockIcon from '@mui/icons-material/Lock';
 import { makeStyles } from '@mui/styles';
+import './Turn.css';
 
 const useStyles = (color) => makeStyles((theme) => {
   const { blue, green, red, yellow } = theme.palette;
@@ -116,6 +117,10 @@ export default function ColorRow(props) {
     className,
     readOnly = false,
     dieRemoved = false,
+    // Game rooms: index -> 'white' | 'color' for squares that are legal marks
+    // for the current roll, and a square to shake after a blocked tap.
+    highlights = null,
+    shake = null,
   } = props;
   const [marks, disabled] = row;
   const classes = useStyles(color)();
@@ -133,6 +138,15 @@ export default function ColorRow(props) {
       onClick(...args);
     }
   };
+  const hintClasses = (i) => {
+    const glow = highlights && highlights[i];
+    return clsx(
+      glow === 'white' && 'qwixx-glow-white',
+      glow === 'color' && 'qwixx-glow-color',
+      shake && shake.index === i && 'qwixx-shake',
+    );
+  };
+  const hintProps = (i) => (highlights && highlights[i] ? { 'data-highlight': highlights[i] } : {});
 
   return (
     <Grid
@@ -157,8 +171,9 @@ export default function ColorRow(props) {
               ? <Grid
                   item
                   xs
-                  key={color + i}
-                  className={clsx(classes.height100, classes.number, classes.square, disabled[i] && !selected ? classes.disabledNumber : classes.liveNumber, readOnly && classes.readOnly)}
+                  className={clsx(classes.height100, classes.number, classes.square, disabled[i] && !selected ? classes.disabledNumber : classes.liveNumber, readOnly && classes.readOnly, hintClasses(i))}
+                  key={shake && shake.index === i ? `${color}${i}-${shake.at}` : color + i}
+                  {...hintProps(i)}
                   onClick={() => handleClick(color, i)}
                   data-testid={`${color}-${i}`}
                   role="checkbox"
@@ -177,8 +192,9 @@ export default function ColorRow(props) {
               : <Grid
                   item
                   xs
-                  key={color + i}
-                  className={clsx(classes.height100, classes.number, classes.square, disabled[i] && !selected ? classes.disabledNumber : classes.liveNumber, readOnly && classes.readOnly)}
+                  className={clsx(classes.height100, classes.number, classes.square, disabled[i] && !selected ? classes.disabledNumber : classes.liveNumber, readOnly && classes.readOnly, hintClasses(i))}
+                  key={shake && shake.index === i ? `${color}${i}-${shake.at}` : color + i}
+                  {...hintProps(i)}
                   onClick={() => handleClick(color, i, isLock)}
                   data-testid={`${color}-${i}`}
                   role="checkbox"

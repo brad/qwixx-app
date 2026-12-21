@@ -1,6 +1,6 @@
 import React, { Component, Suspense } from 'react';
 import cloneDeep from 'lodash.clonedeep';
-import { Grid } from '@mui/material';
+import { Grid, Dialog, DialogActions, DialogContent, Button } from '@mui/material';
 import { ThemeProvider } from '@mui/material/styles';
 import { withStyles } from '@mui/styles';
 import PortraitMode from './components/PortraitMode';
@@ -12,6 +12,7 @@ import { cloudAvailable, startCloud } from './firebase';
 import { buildTheme, buildDialogTheme } from './colors';
 import MemeDisplay from './components/MemeDisplay';
 import RoomPlayers from './components/RoomPlayers';
+import DiceTray from './components/DiceTray';
 import {
   ROW_COLORS,
   compactCard,
@@ -30,6 +31,21 @@ import {
   activeTurn,
   turnAfterLeaving,
 } from './rooms/logic';
+import {
+  blankTurn,
+  turnKey,
+  advanceTurn,
+  currentRoll,
+  legalMoves,
+  highlightMap,
+  lockedRows,
+  gateMark,
+  gateStrike,
+  needsStrikePrompt,
+  recordMark,
+  recordAuto,
+  recordStrike,
+} from './rooms/turn';
 import sixSevenSound from './assets/six-seven.wav';
 
 // The room dialog (and its QR code library) loads only when it is opened.
@@ -59,6 +75,22 @@ const styles = (theme) => ({
 });
 
 const diceIndex = { red: 2, yellow: 3, green: 4, blue: 5 };
+
+const toastStyle = {
+  position: 'fixed',
+  left: '50%',
+  bottom: '24vh',
+  transform: 'translateX(-50%)',
+  zIndex: 70,
+  padding: '6px 14px',
+  borderRadius: 16,
+  background: 'rgba(20, 22, 28, 0.9)',
+  color: 'white',
+  fontFamily: 'sans-serif',
+  fontSize: 15,
+  pointerEvents: 'none',
+  whiteSpace: 'nowrap',
+};
 const blankState = {
   moves: [],
   blue: [
@@ -116,6 +148,23 @@ const loadGame = () => {
   }
 };
 
+const TURN_KEY = 'QwixxTurn';
+const TOAST_MS = 1600;
+
+/** This player's record of the current room turn ({ code, turn }), or null. */
+const loadTurn = (code) => {
+  try {
+    const saved = JSON.parse(localStorage.getItem(TURN_KEY) || 'null');
+    if (saved && saved.code === code && saved.turn && Array.isArray(saved.turn.marks)
+      && Array.isArray(saved.turn.auto) && typeof saved.turn.key === 'string') {
+      return { ...blankTurn(), ...saved.turn };
+    }
+  } catch (e) {
+    // fall through
+  }
+  return null;
+};
+
 const LAST = 10; // index of the last number (12 on red/yellow, 2 on green/blue)
 const LOCK = 11; // index of the lock
 
@@ -152,6 +201,12 @@ class QuixxScoreCard extends Component {
     roomBusy: false,
     roomError: null,
     roomInitialCode: '',
+    // Room turn rules: what I crossed this turn, the dice tray, feedback.
+    turn: blankTurn(),
+    trayOpen: false,
+    shake: null,
+    turnToast: null,
+    strikePromptOpen: false,
   };
 
   componentDidMount() {
@@ -321,6 +376,85 @@ class QuixxScoreCard extends Component {
   componentDidUpdate() {
     this.saveGame();
     this.syncToRoom();
+    this.syncTurn();
+  }
+
+  // ---- Room turns: dice, legal moves and the one-mark / two-mark rules
+
+  /**
+   * Where the room's turn stands for this player: { active (a room game in
+   * progress), turnUid, isRoller, roll (sent this turn, or null), moves }.
+   */
+  turnContext = (state = this.state) => {
+    const { room } = state;
+    const active = !!(room && room.uid && room.data && room.data.status !== 'ended');
+    if (!active) {
+      return { active: false, turnUid: null, isRoller: false, roll: null, moves: { white: {}, color: {} } };
+    }
+    const turnUid = activeTurn(room.data, room.players);
+    const roll = currentRoll(room.data, turnUid);
+    const isRoller = !!turnUid && turnUid === room.uid;
+    const moves = legalMoves({ card: state, roll, roomLocks: room.data.locks, isRoller, turn: state.turn });
+    return { active, turnUid, isRoller, roll, moves };
+  }
+
+  /** Starts a fresh turn record when the dice move on or a new roll comes in. */
+  syncTurn = () => {
+    const { room, turn } = this.state;
+    if (!room || !room.data) return;
+    const { active, turnUid, isRoller, roll } = this.turnContext();
+    const key = active ? turnKey(room.data.round, turnUid, roll) : '';
+    const next = advanceTurn(turn, key);
+    if (next !== turn) {
+      this.setState({ turn: next });
+      this.saveTurn(next);
+    }
+    // The tray opens by itself once at the start of my roll (with others in the room).
+    const trayKey = `${room.code}|${room.data.round || 0}|${turnUid}`;
+    if (active && isRoller && !roll && room.players.length > 1 && this.trayShownFor !== trayKey) {
+      this.trayShownFor = trayKey;
+      this.setState({ trayOpen: true });
+    }
+  }
+
+  saveTurn = (turn) => {
+    const { room } = this.state;
+    try {
+      if (room) localStorage.setItem(TURN_KEY, JSON.stringify({ code: room.code, turn }));
+    } catch (e) {
+      // A reload mid-turn just starts the turn record over.
+    }
+  }
+
+  setTurnRecord = (update) => {
+    this.setState(({ turn }) => {
+      const next = update(turn);
+      this.saveTurn(next);
+      return { turn: next };
+    });
+  }
+
+  /** Gentle feedback for a tap the turn rules don't allow. */
+  blockTap = (reason, square = null) => {
+    const at = Date.now();
+    this.setState({ turnToast: { text: reason, at }, shake: square ? { ...square, at } : null });
+    clearTimeout(this.toastTimer);
+    this.toastTimer = setTimeout(() => this.safeSetState({ turnToast: null, shake: null }), TOAST_MS);
+  }
+
+  handleSendRoll = (dice) => {
+    const { room } = this.state;
+    const { active, turnUid, isRoller } = this.turnContext();
+    this.setState({ trayOpen: false });
+    if (!active || (!isRoller && !room.isHost) || !turnUid || !this.cloud || !this.cloud.rooms) return;
+    this.cloud.rooms.setRoll(room.code, turnUid, dice).catch(this.handleRoomError);
+  }
+
+  handleStrikePromptYes = () => {
+    this.setState({ strikePromptOpen: false });
+    const index = this.state.strikes.findIndex((s) => !s);
+    if (index >= 0) this.handleClickStrikes(index);
+    this.passTurn();
   }
 
   /** Writes the game (never dialogs or other transient UI) to storage when it changed. */
@@ -338,6 +472,7 @@ class QuixxScoreCard extends Component {
 
   componentWillUnmount() {
     this.unmounted = true;
+    clearTimeout(this.toastTimer);
     this.stopWatchingRoom();
     window.removeEventListener('online', this.handleOnline);
     if (this.cloud) {
@@ -363,6 +498,22 @@ class QuixxScoreCard extends Component {
     const [marks, disabled] = this.state[color];
     const isMarking = !marks[index];
     const dieIndex = diceIndex[color];
+
+    // In a room, once the dice are in: only the marks this roll allows.
+    const ctx = this.turnContext();
+    const gate = gateMark(color, index, {
+      inRoom: ctx.active,
+      rollActive: !!ctx.roll,
+      isRoller: ctx.isRoller,
+      turn: this.state.turn,
+      moves: ctx.moves,
+      marked: !isMarking,
+      isLock,
+    });
+    if (!gate.ok) {
+      this.blockTap(gate.reason, { color, index });
+      return;
+    }
 
     // if disabled do nothing. Undo may take back a mark left of a later one
     // (the 6-7 rule's 8 on green/blue) unless the row is locked.
@@ -420,6 +571,10 @@ class QuixxScoreCard extends Component {
 
     this.updateRow(color, marks);
 
+    if (ctx.active && !isLock) {
+      this.setTurnRecord((turn) => recordMark(turn, color, index, gate.step, isMarking));
+    }
+
     if (autoEightIndex !== null) {
       this.trigger67Rule(color, autoEightIndex);
     }
@@ -474,6 +629,10 @@ class QuixxScoreCard extends Component {
     marks[index] = true;
     this.state.moves.unshift([color, index]);
     this.updateRow(color, marks);
+    // Never counts against the turn's marks, but can be undone this turn.
+    if (this.turnContext().active) {
+      this.setTurnRecord((turn) => recordAuto(turn, color, index));
+    }
   }
 
   handleClickUndo = () => {
@@ -489,6 +648,25 @@ class QuixxScoreCard extends Component {
    */
   handleClickStrikes = (index) => {
     const marks = this.state.strikes;
+
+    // In a room only the roller takes a strike (and not after crossing a number).
+    const ctx = this.turnContext();
+    const gate = gateStrike(index, {
+      inRoom: ctx.active,
+      hasTurn: !!ctx.turnUid,
+      rollActive: !!ctx.roll,
+      isRoller: ctx.isRoller,
+      turn: this.state.turn,
+      marked: !!marks[index],
+    });
+    if (!gate.ok) {
+      this.blockTap(gate.reason);
+      return;
+    }
+    if (ctx.active) {
+      const marking = !marks[index];
+      this.setTurnRecord((turn) => recordStrike(turn, index, marking));
+    }
 
     // mark the square
     marks[index] = !marks[index];
@@ -698,6 +876,8 @@ class QuixxScoreCard extends Component {
     this.prevLocks = cardLocks(this.state);
     this.endShownRound = null;
     this.setState({
+      turn: loadTurn(code) || blankTurn(),
+      trayOpen: false,
       roomBusy: false,
       roomError: null,
       roomDialogOpen: rejoin ? this.state.roomDialogOpen : true,
@@ -731,6 +911,18 @@ class QuixxScoreCard extends Component {
   /** The active player passes the dice on; the host may too (someone wandered off). */
   handlePassTurn = () => {
     const { room } = this.state;
+    if (!room || !room.data) return;
+    const { roll, isRoller } = this.turnContext();
+    // The roller crossed nothing for this roll: that's a strike.
+    if (isRoller && needsStrikePrompt({ rollActive: !!roll, isRoller, turn: this.state.turn })) {
+      this.setState({ strikePromptOpen: true });
+      return;
+    }
+    this.passTurn();
+  }
+
+  passTurn = () => {
+    const { room } = this.state;
     if (!room || !room.data || !this.cloud || !this.cloud.rooms) return;
     const current = activeTurn(room.data, room.players);
     if (current !== room.uid && !room.isHost) return;
@@ -757,6 +949,8 @@ class QuixxScoreCard extends Component {
       room: null,
       roomDialogOpen: true,
       roomError: 'The host removed you from the room.',
+      turn: blankTurn(),
+      trayOpen: false,
     });
   }
 
@@ -890,7 +1084,7 @@ class QuixxScoreCard extends Component {
         .catch((error) => console.error('Could not leave the room:', error));
     }
     this.setMembership(null);
-    this.setState({ room: null, roomDialogOpen: false, roomError: null });
+    this.setState({ room: null, roomDialogOpen: false, roomError: null, turn: blankTurn(), trayOpen: false });
   }
 
   handleSetRoomRule = (is67RuleEnabled) => {
@@ -948,6 +1142,9 @@ class QuixxScoreCard extends Component {
       ? activeTurn(room.data, room.players) : null;
     const canPassTurn = !!(room && room.data && room.data.status !== 'ended'
       && (turnUid === room.uid || room.isHost) && room.players.length > 1);
+    const turnCtx = this.turnContext();
+    const highlights = turnCtx.roll ? highlightMap(turnCtx.moves) : null;
+    const showTray = turnCtx.active && turnCtx.isRoller && this.state.trayOpen;
 
     if (isPortrait) {
       return <PortraitMode />;
@@ -968,6 +1165,7 @@ class QuixxScoreCard extends Component {
       const {
         account: _account, historyRev: _historyRev, room: inRoom,
         roomDialogOpen: _rd, roomBusy: _rb, roomError: _re, roomInitialCode: _rc,
+        turn: _turn, trayOpen: _to, shake: _sh, turnToast: _tt, strikePromptOpen: _sp,
         ...cardState
       } = this.state;
       const record = {
@@ -1014,6 +1212,8 @@ class QuixxScoreCard extends Component {
           onSettings={() => this.setState({settingsDialogOpen: true})}
           onRoom={roomsAvailable ? () => this.setState({ roomDialogOpen: true, roomError: null }) : null}
           inRoom={!!room}
+          highlights={highlights}
+          shake={this.state.shake}
         />
 
         {room && (
@@ -1023,11 +1223,39 @@ class QuixxScoreCard extends Component {
             myUid={room.uid}
             turnUid={turnUid}
             onPass={canPassTurn ? this.handlePassTurn : undefined}
+            roll={turnCtx.roll}
+            onDice={turnCtx.active && turnCtx.isRoller ? () => this.setState(({ trayOpen }) => ({ trayOpen: !trayOpen })) : undefined}
           />
+        )}
+
+        {showTray && (
+          <DiceTray
+            key={`${turnCtx.turnUid}|${turnCtx.roll ? turnCtx.roll.at : ''}`}
+            locked={lockedRows(this.state, room.data.locks)}
+            initial={turnCtx.roll}
+            onSend={this.handleSendRoll}
+            onClose={() => this.setState({ trayOpen: false })}
+          />
+        )}
+
+        {this.state.turnToast && (
+          <div className="qwixx-toast" role="status" data-testid="turn-toast" style={toastStyle}>
+            {this.state.turnToast.text}
+          </div>
         )}
 
         <ThemeProvider theme={this.getDialogTheme(settings.rowColors)}>
         <MemeDisplay open={showMeme} onClose={() => this.setState({ showMeme: false })} />
+
+        <Dialog open={this.state.strikePromptOpen} onClose={() => this.setState({ strikePromptOpen: false })}>
+          <DialogContent style={{ fontSize: 18 }} data-testid="strike-prompt">
+            You crossed nothing this roll. Take a strike?
+          </DialogContent>
+          <DialogActions>
+            <Button onClick={() => this.setState({ strikePromptOpen: false })}>Cancel</Button>
+            <Button variant="contained" onClick={this.handleStrikePromptYes} data-testid="strike-prompt-yes">Yes</Button>
+          </DialogActions>
+        </Dialog>
 
         <SettingsDialog
           open={settingsDialogOpen}

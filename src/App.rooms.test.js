@@ -347,7 +347,7 @@ test('the active player passes the dice with "Done"; it moves in join order and 
   fireEvent.click(screen.getByTestId('turn-pass'));
   await act(async () => { fake.flush(); });
   await settle();
-  expect(fake.calls).toContainEqual(['updateDoc', `rooms/${code}`, { turnUid: 'maggie' }]);
+  expect(fake.calls).toContainEqual(['updateDoc', `rooms/${code}`, { turnUid: 'maggie', roll: null }]);
   expect(screen.getByTestId('turn-player')).toHaveTextContent('🎲Maggie');
   expect(screen.queryByTestId('your-roll')).not.toBeInTheDocument();
   // I'm the host, so I can still move it along (Maggie wandered off)
