@@ -3,7 +3,7 @@ import clsx from 'clsx';
 import { Grid } from '@mui/material';
 import { makeStyles } from '@mui/styles';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
-import { faRedo, faCircleStop, faTrophy, faCog } from '@fortawesome/free-solid-svg-icons';
+import { faRedo, faCircleStop, faTrophy, faCog, faUsers } from '@fortawesome/free-solid-svg-icons';
 
 const useStyles = makeStyles((theme) => {
   const { grey, blue, green, red, yellow } = theme.palette;
@@ -109,6 +109,8 @@ function StrikesRow(props) {
     onEndGame,
     onHistory,
     onSettings,
+    onRoom,
+    inRoom = false,
     className,
     moves,
     strikes,
@@ -167,7 +169,13 @@ function StrikesRow(props) {
                 </Grid>
               </>
             )}
-          <Grid item xs={1} key='5'></Grid>
+          {!readOnly && onRoom ? (
+            <Grid item xs={1} key='5' className={classes.iconContainer} data-testid="RoomIcon" onClick={onRoom} aria-label="Game room">
+              <FontAwesomeIcon icon={faUsers} className={classes.icon} style={inRoom ? { color: '#8fd18f' } : undefined} />
+            </Grid>
+          ) : (
+            <Grid item xs={1} key='5'></Grid>
+          )}
           <Grid item xs={1} key='6'></Grid>
           {strikes.map((strike, i) => (
             <Grid item xs

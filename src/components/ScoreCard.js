@@ -56,6 +56,8 @@ export default function ScoreCard(props) {
     onReset = noop,
     onHistory = noop,
     onSettings = noop,
+    onRoom = null,
+    inRoom = false,
   } = props;
   const {
     moves = [],
@@ -89,6 +91,8 @@ export default function ScoreCard(props) {
         onReset={onReset}
         onHistory={onHistory}
         onSettings={onSettings}
+        onRoom={onRoom}
+        inRoom={inRoom}
         onClick={readOnly ? noop : onClickStrikes}
         totalScore={cardTotal(card)}
         strikesScore={-strikesScore}

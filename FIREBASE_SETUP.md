@@ -51,3 +51,33 @@ users/{uid}/games/{gameId}  { date, score, won, state, updatedAt }
 `state` is the finished score card as a JSON string (Firestore cannot store
 the board's nested arrays). Games saved before ids existed get a
 deterministic id from their date and score, so merging never duplicates them.
+
+## Game rooms
+
+Players at the same table join one room; every phone shows each player's
+name and total, rows locked on any phone are locked on all of them, and the
+game ends for everyone when two rows are locked or anyone has 4 strikes.
+
+- **Create:** room icon (👥, bottom row) → enter a name → **Create room**. The
+  dialog shows a 4-letter code (no I, L or O) and a QR code of
+  `<this app's URL>?room=CODE`.
+- **Join:** scan the QR / open the link, or room icon → type the code →
+  **Join**. No Google account needed: guests are signed in anonymously.
+- The room is remembered on the device (`QwixxRoom` in localStorage), so a
+  reload or a phone waking up drops back into it. **Leave room** goes back
+  to solo play. The host sets the 6-7 rule for the room and starts a
+  **Rematch** (same room, fresh cards).
+- Without a room the app works exactly as before, offline included.
+
+```
+rooms/{code}               { hostUid, createdAt, status, settings: { is67RuleEnabled },
+                             locks: { red, yellow, green, blue }, round }
+rooms/{code}/players/{uid} { name, score, strikes, card: { red, yellow, green, blue },
+                             round, joinedAt, updatedAt }
+```
+
+`card` holds each row's 12 squares as a bit field (0-4095). Rooms need
+**Anonymous** sign-in enabled and the rooms section of `firestore.rules`
+published; until then the room dialog says rooms aren't available and solo
+play is unaffected. Rooms are never deleted by the app; a Firestore TTL
+policy can clean up old ones if they pile up.

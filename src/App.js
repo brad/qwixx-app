@@ -1,4 +1,4 @@
-import React, { Component } from 'react';
+import React, { Component, Suspense } from 'react';
 import cloneDeep from 'lodash.clonedeep';
 import { Grid } from '@mui/material';
 import { ThemeProvider } from '@mui/material/styles';
@@ -11,7 +11,25 @@ import { loadHistory, saveHistory, newGameId } from './history';
 import { cloudAvailable, startCloud } from './firebase';
 import { buildTheme, buildDialogTheme } from './colors';
 import MemeDisplay from './components/MemeDisplay';
+import RoomPlayers from './components/RoomPlayers';
+import {
+  ROW_COLORS,
+  compactCard,
+  strikeCount,
+  cardLocks,
+  reconcileLocks,
+  lockWrite,
+  gameOverReason,
+  roomCodeFromUrl,
+  loadRoomMembership,
+  saveRoomMembership,
+  roomErrorMessage,
+  cleanName,
+} from './rooms/logic';
 import sixSevenSound from './assets/six-seven.wav';
+
+// The room dialog (and its QR code library) loads only when it is opened.
+const RoomDialog = React.lazy(() => import(/* webpackChunkName: "room" */ './components/dialogs/RoomDialog'));
 
 const scoring = [0, 1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 66, 78];
 const styles = (theme) => ({
@@ -123,6 +141,13 @@ class QuixxScoreCard extends Component {
     account: { available: cloudAvailable(), user: null, busy: false, error: null },
     // Bumped when the cloud sync rewrites the history, so it is shown again.
     historyRev: 0,
+    // Game room: null when playing solo, else
+    // { code, uid, isHost, data (room doc), players, recorded, error }
+    room: null,
+    roomDialogOpen: false,
+    roomBusy: false,
+    roomError: null,
+    roomInitialCode: '',
   };
 
   componentDidMount() {
@@ -171,14 +196,34 @@ class QuixxScoreCard extends Component {
     // Save the game whenever the app is hidden or closed. Mobile browsers may
     // kill a backgrounded app without firing pagehide, so visibilitychange
     // (hidden) is the reliable one; componentDidUpdate also saves every change.
-    this.handlePageHide = () => this.saveGame(true);
+    this.handlePageHide = () => {
+      this.saveGame(true);
+      this.flushRoom();
+    };
     this.handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
         this.saveGame(true);
+        this.flushRoom();
+      } else {
+        this.retryRoom();
       }
     };
     window.addEventListener('pagehide', this.handlePageHide);
     document.addEventListener('visibilitychange', this.handleVisibilityChange);
+
+    this.handleOnline = () => this.retryRoom();
+    window.addEventListener('online', this.handleOnline);
+
+    // A join link (?room=CODE) opens the join form; a room this device was in
+    // is rejoined once sign-in is ready.
+    this.membership = loadRoomMembership();
+    const linkCode = roomCodeFromUrl();
+    if (linkCode) {
+      this.clearRoomFromUrl();
+      if (!this.membership || this.membership.code !== linkCode) {
+        this.setState({ roomDialogOpen: true, roomInitialCode: linkCode });
+      }
+    }
 
     this.startCloud();
   }
@@ -211,6 +256,13 @@ class QuixxScoreCard extends Component {
       this.cloud = cloud;
       if (!cloud) {
         this.setAccount({ available: false });
+        return;
+      }
+      if (cloud.rooms && cloud.rooms.setErrorHandler) {
+        cloud.rooms.setErrorHandler(this.handleRoomError);
+      }
+      if (this.membership) {
+        this.rejoinRoom();
       }
     });
   }
@@ -225,22 +277,45 @@ class QuixxScoreCard extends Component {
     this.safeSetState(({ account }) => ({ account: { ...account, ...changes } }));
   }
 
+  /**
+   * In a room, signing in or out changes who this player is: their entry is
+   * removed first and the room is rejoined as the new user afterwards.
+   */
+  leaveRoomEntry = () => {
+    const { room } = this.state;
+    if (!room || !room.uid || !this.cloud || !this.cloud.rooms) return Promise.resolve();
+    this.stopWatchingRoom();
+    return this.cloud.rooms.leave(room.code, room.uid).catch((error) => console.error('Could not leave the room:', error));
+  }
+
+  rejoinAfterAccountChange = () => {
+    if (this.membership && this.state.room) {
+      this.rejoinRoom();
+    }
+  }
+
   handleSignIn = () => {
     if (!this.cloud) return;
     this.setAccount({ busy: true, error: null });
-    this.cloud.signInWithGoogle()
+    this.leaveRoomEntry()
+      .then(() => this.cloud.signInWithGoogle())
       .then(() => this.setAccount({ busy: false }))
-      .catch((error) => this.setAccount({ busy: false, error: (error && (error.code || error.message)) || 'Sign-in failed' }));
+      .catch((error) => this.setAccount({ busy: false, error: (error && (error.code || error.message)) || 'Sign-in failed' }))
+      .then(this.rejoinAfterAccountChange);
   }
 
   handleSignOut = () => {
     if (!this.cloud) return;
     this.setAccount({ error: null });
-    this.cloud.signOut().catch((error) => this.setAccount({ error: (error && error.code) || 'Sign-out failed' }));
+    this.leaveRoomEntry()
+      .then(() => this.cloud.signOut())
+      .catch((error) => this.setAccount({ error: (error && error.code) || 'Sign-out failed' }))
+      .then(this.rejoinAfterAccountChange);
   }
 
   componentDidUpdate() {
     this.saveGame();
+    this.syncToRoom();
   }
 
   /** Writes the game (never dialogs or other transient UI) to storage when it changed. */
@@ -258,6 +333,8 @@ class QuixxScoreCard extends Component {
 
   componentWillUnmount() {
     this.unmounted = true;
+    this.stopWatchingRoom();
+    window.removeEventListener('online', this.handleOnline);
     if (this.cloud) {
       this.cloud.stop();
     }
@@ -275,7 +352,8 @@ class QuixxScoreCard extends Component {
    * @param {Boolean} isLock Whether or not the square clicked is a lock
   */
   handleClick = (color, index, isLock, isUndo = false) => {
-    const { disabledDice, moves, settings, lastClick } = this.state;
+    const { disabledDice, moves, lastClick } = this.state;
+    const settings = this.effectiveSettings();
     const now = Date.now();
     const [marks, disabled] = this.state[color];
     const isMarking = !marks[index];
@@ -481,6 +559,286 @@ class QuixxScoreCard extends Component {
   getQwixxHistory = () => loadHistory();
   setQwixxHistory = (history) => saveHistory(history);
 
+  // ---- Game rooms
+
+  /** Settings in effect: in a room, the host's house rules apply. */
+  effectiveSettings = () => {
+    const { settings, room } = this.state;
+    if (room && room.data && room.data.settings) {
+      return { ...settings, is67RuleEnabled: !!room.data.settings.is67RuleEnabled };
+    }
+    return settings;
+  }
+
+  clearRoomFromUrl = () => {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('room');
+      window.history.replaceState(window.history.state, '', url.toString());
+    } catch (e) {
+      // Leaving ?room= in the address bar is harmless.
+    }
+  }
+
+  defaultRoomName = () => {
+    if (this.membership && this.membership.name) return this.membership.name;
+    const { user } = this.state.account;
+    return user && !user.isAnonymous && user.displayName ? cleanName(user.displayName) : '';
+  }
+
+  /** What this player shares with the room. */
+  playerSnapshot = (state = this.state) => ({
+    score: cardTotal(state),
+    strikes: strikeCount(state),
+    card: compactCard(state),
+    round: (this.membership && this.membership.round) || 0,
+  });
+
+  setMembership = (membership) => {
+    this.membership = membership;
+    saveRoomMembership(membership);
+  }
+
+  handleRoomError = (error) => {
+    console.error('Room error:', error);
+    const message = roomErrorMessage(error);
+    this.safeSetState(({ room }) => (room ? { room: { ...room, error: message } } : { roomError: message }));
+  }
+
+  /** A fresh card for a new room game (dialogs closed). */
+  resetCardForRoom = () => {
+    this.setState({ ...cloneDeep(blankState) });
+  }
+
+  handleCreateRoom = (name) => {
+    const rooms = this.cloud && this.cloud.rooms;
+    if (!rooms) return;
+    this.setState({ roomBusy: true, roomError: null });
+    this.resetCardForRoom();
+    const blank = { ...cloneDeep(blankState) };
+    rooms.create({ name, settings: this.state.settings, player: this.playerSnapshot(blank) })
+      .then(({ code, uid }) => this.enterRoom({ code, uid, name, round: 0 }))
+      .catch((error) => {
+        console.error('Could not create a room:', error);
+        this.safeSetState({ roomBusy: false, roomError: roomErrorMessage(error) });
+      });
+  }
+
+  handleJoinRoom = (code, name) => {
+    const rooms = this.cloud && this.cloud.rooms;
+    if (!rooms) return;
+    this.setState({ roomBusy: true, roomError: null });
+    this.resetCardForRoom();
+    const blank = { ...cloneDeep(blankState) };
+    rooms.join(code, { name, player: this.playerSnapshot(blank) })
+      .then(({ uid, room }) => this.enterRoom({ code, uid, name, round: room.round || 0 }))
+      .catch((error) => {
+        console.error('Could not join the room:', error);
+        this.safeSetState({ roomBusy: false, roomError: roomErrorMessage(error) });
+      });
+  }
+
+  /** Back into the room this device was in (reload, phone woke up). */
+  rejoinRoom = () => {
+    const rooms = this.cloud && this.cloud.rooms;
+    const membership = this.membership;
+    if (!rooms || !membership || this.rejoining) return;
+    this.rejoining = true;
+    rooms.join(membership.code, { name: membership.name || 'Player', player: this.playerSnapshot() })
+      .then(({ uid, room }) => {
+        this.rejoining = false;
+        const round = room.round || 0;
+        if (membership.round !== null && membership.round !== round) {
+          this.resetCardForRoom();
+        }
+        this.enterRoom({ ...membership, uid, round }, true);
+      })
+      .catch((error) => {
+        this.rejoining = false;
+        console.error('Could not rejoin the room:', error);
+        if (error && (error.code === 'room/not-found' || error.code === 'permission-denied')) {
+          // The room is gone or rooms are unavailable: play solo.
+          this.setMembership(null);
+          this.safeSetState({ room: null, roomError: roomErrorMessage(error) });
+        } else {
+          // Probably offline: show the room as reconnecting and try again later.
+          this.safeSetState({
+            room: { code: membership.code, uid: null, isHost: false, data: null, players: [], recorded: false, error: roomErrorMessage(error) },
+          });
+        }
+      });
+  }
+
+  retryRoom = () => {
+    const { room } = this.state;
+    if (this.membership && room && !room.data && !this.rejoining) {
+      this.rejoinRoom();
+    }
+  }
+
+  enterRoom = ({ code, uid, name, round }, rejoin = false) => {
+    if (this.unmounted) return;
+    const previous = this.membership && this.membership.code === code ? this.membership : null;
+    this.setMembership({
+      code,
+      name,
+      round,
+      recordedRound: previous ? previous.recordedRound : null,
+    });
+    this.lastSharedPlayer = null;
+    this.prevLocks = cardLocks(this.state);
+    this.endShownRound = null;
+    this.setState({
+      roomBusy: false,
+      roomError: null,
+      roomDialogOpen: rejoin ? this.state.roomDialogOpen : true,
+      room: { code, uid, isHost: false, data: null, players: [], recorded: this.membership.recordedRound === round, error: null },
+    });
+    this.watchRoom(code);
+  }
+
+  watchRoom = (code) => {
+    this.stopWatchingRoom();
+    this.unwatchRoom = this.cloud.rooms.watch(code, {
+      onRoom: (data) => this.handleRoomSnapshot(code, data),
+      onPlayers: (players) => this.handlePlayersSnapshot(code, players),
+      onError: this.handleRoomError,
+    });
+  }
+
+  stopWatchingRoom = () => {
+    if (this.unwatchRoom) {
+      this.unwatchRoom();
+      this.unwatchRoom = null;
+    }
+  }
+
+  flushRoom = () => {
+    if (this.state.room && this.cloud && this.cloud.rooms) {
+      this.cloud.rooms.flush().catch(this.handleRoomError);
+    }
+  }
+
+  handleRoomSnapshot = (code, data) => {
+    const { room } = this.state;
+    if (!room || room.code !== code || this.unmounted) return;
+    if (!data) {
+      this.handleLeaveRoom();
+      this.setState({ roomError: 'That room no longer exists.' });
+      return;
+    }
+    const round = data.round || 0;
+    const newRound = this.membership && this.membership.round !== round;
+    if (newRound) {
+      // Rematch: a fresh card for everyone, same room.
+      this.setMembership({ ...this.membership, round });
+      this.endShownRound = null;
+      // The cleared locks came from the room: don't write them back.
+      this.prevLocks = cardLocks(blankState);
+      this.setState({ ...cloneDeep(blankState) });
+    }
+    this.setState(({ room: current }) => ({
+      room: {
+        ...current,
+        data,
+        isHost: data.hostUid === current.uid,
+        recorded: this.membership.recordedRound === round,
+        error: null,
+      },
+    }), () => {
+      this.applyRoomLocks();
+      this.checkRoomGameOver();
+    });
+  }
+
+  handlePlayersSnapshot = (code, players) => {
+    const { room } = this.state;
+    if (!room || room.code !== code || this.unmounted) return;
+    this.setState(({ room: current }) => ({ room: { ...current, players } }), this.checkRoomGameOver);
+  }
+
+  /** Locks (or unlocks) rows on this card to match the room. */
+  applyRoomLocks = () => {
+    const { room } = this.state;
+    if (!room || !room.data) return;
+    const { apply, reassert } = reconcileLocks(room.data.locks, this.state);
+    apply.forEach(({ color, locked }) => this.applyRoomLock(color, locked));
+    reassert.forEach((color) => this.cloud.rooms.setLock(room.code, color, true).catch(this.handleRoomError));
+    // Locks that came from the room are not written back.
+    this.prevLocks = cardLocks(this.state);
+  }
+
+  /** The same change as tapping the lock after another player locked the row. */
+  applyRoomLock = (color, locked) => {
+    const [marks] = this.state[color];
+    const { disabledDice } = this.state;
+    marks[LOCK] = locked;
+    disabledDice[diceIndex[color]] = locked;
+    this.updateRow(color, marks);
+  }
+
+  checkRoomGameOver = () => {
+    const { room } = this.state;
+    if (!room || !room.data) return;
+    const reason = gameOverReason(room.data, room.players);
+    if (!reason) return;
+    const round = room.data.round || 0;
+    if (room.isHost && room.data.status !== 'ended') {
+      this.cloud.rooms.end(room.code).catch(this.handleRoomError);
+    }
+    if (this.endShownRound !== round && !room.recorded) {
+      this.endShownRound = round;
+      this.setState({ endGameDialogOpen: true });
+    }
+  }
+
+  /** Shares lock changes and this player's card with the room. */
+  syncToRoom = () => {
+    const { room } = this.state;
+    if (!room || !room.data || !this.cloud || !this.cloud.rooms) return;
+    const rooms = this.cloud.rooms;
+
+    const locks = cardLocks(this.state);
+    const previous = this.prevLocks || locks;
+    this.prevLocks = locks;
+    ROW_COLORS.forEach((color) => {
+      if (locks[color] === previous[color]) return;
+      const value = lockWrite(color, locks[color], room.data.locks, room.players, room.uid);
+      if (value !== null) {
+        rooms.setLock(room.code, color, value).catch(this.handleRoomError);
+      }
+    });
+
+    const player = this.playerSnapshot();
+    const json = JSON.stringify(player);
+    if (json !== this.lastSharedPlayer) {
+      this.lastSharedPlayer = json;
+      rooms.updatePlayer(room.code, room.uid, this.membership.name, player);
+    }
+  }
+
+  handleLeaveRoom = () => {
+    const { room } = this.state;
+    this.stopWatchingRoom();
+    if (room && room.uid && this.cloud && this.cloud.rooms) {
+      this.cloud.rooms.leave(room.code, room.uid).catch((error) => console.error('Could not leave the room:', error));
+    }
+    this.setMembership(null);
+    this.setState({ room: null, roomDialogOpen: false, roomError: null });
+  }
+
+  handleSetRoomRule = (is67RuleEnabled) => {
+    const { room } = this.state;
+    if (!room || !room.isHost) return;
+    this.cloud.rooms.setSettings(room.code, { is67RuleEnabled }).catch(this.handleRoomError);
+  }
+
+  handleRematch = () => {
+    const { room } = this.state;
+    if (!room || !room.isHost || !room.data) return;
+    this.cloud.rooms.rematch(room.code, room.data.round || 0).catch(this.handleRoomError);
+  }
+
   render() {
     const { classes } = this.props;
     // const theme = useTheme();
@@ -500,7 +858,23 @@ class QuixxScoreCard extends Component {
       showMeme,
       viewedGame,
       account,
+      room,
+      roomDialogOpen,
     } = this.state;
+    const roomsAvailable = account.available;
+    // My own entry shows my live score, without waiting for the debounced write.
+    const roomView = room && room.uid ? {
+      ...room,
+      players: [
+        ...room.players.filter((p) => p.uid !== room.uid),
+        {
+          ...(room.players.find((p) => p.uid === room.uid) || {}),
+          uid: room.uid,
+          name: (this.membership && this.membership.name) || 'Player',
+          score: cardTotal(this.state),
+        },
+      ],
+    } : room;
 
     if (isPortrait) {
       return <PortraitMode />;
@@ -518,7 +892,11 @@ class QuixxScoreCard extends Component {
     const handleRecordScore = (e, won) => {
       this.setState({endGameDialogOpen: false});
       const scores = this.getQwixxHistory();
-      const { account: _account, historyRev: _historyRev, ...cardState } = this.state;
+      const {
+        account: _account, historyRev: _historyRev, room: inRoom,
+        roomDialogOpen: _rd, roomBusy: _rb, roomError: _re, roomInitialCode: _rc,
+        ...cardState
+      } = this.state;
       const record = {
         'id': newGameId(),
         'date': (new Date()).toISOString(),
@@ -531,6 +909,13 @@ class QuixxScoreCard extends Component {
       this.setQwixxHistory(scores);
       if (this.cloud) {
         this.cloud.recordGame(record);
+      }
+      if (inRoom && inRoom.data) {
+        // In a room the card stays until the host starts a rematch.
+        const round = inRoom.data.round || 0;
+        this.setMembership({ ...this.membership, recordedRound: round });
+        this.setState(({ room }) => ({ room: room && { ...room, recorded: true } }));
+        return;
       }
       this.handleReset();
     };
@@ -554,7 +939,11 @@ class QuixxScoreCard extends Component {
           onReset={() => this.setState({resetDialogOpen: true})}
           onHistory={() => this.setState({historyDialogOpen: true})}
           onSettings={() => this.setState({settingsDialogOpen: true})}
+          onRoom={roomsAvailable ? () => this.setState({ roomDialogOpen: true, roomError: null }) : null}
+          inRoom={!!room}
         />
+
+        {room && <RoomPlayers code={room.code} players={roomView.players} myUid={room.uid} />}
 
         <ThemeProvider theme={this.getDialogTheme(settings.rowColors)}>
         <MemeDisplay open={showMeme} onClose={() => this.setState({ showMeme: false })} />
@@ -575,7 +964,27 @@ class QuixxScoreCard extends Component {
           onLoss={handleLoss}
           onWin={handleWin}
           score={getTotalScore()}
+          room={room && room.data ? { ...roomView, onRematch: this.handleRematch } : null}
         />
+
+        {roomsAvailable && roomDialogOpen && (
+          <Suspense fallback={null}>
+            <RoomDialog
+              open={roomDialogOpen}
+              onClose={() => this.setState({ roomDialogOpen: false })}
+              room={roomView}
+              defaultName={this.defaultRoomName()}
+              initialCode={this.state.roomInitialCode}
+              busy={this.state.roomBusy}
+              error={this.state.roomError}
+              onCreate={this.handleCreateRoom}
+              onJoin={this.handleJoinRoom}
+              onSetRule={this.handleSetRoomRule}
+              onRematch={this.handleRematch}
+              onLeave={this.handleLeaveRoom}
+            />
+          </Suspense>
+        )}
 
         <ResetDialog
           open={resetDialogOpen}
