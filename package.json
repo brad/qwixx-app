@@ -13,13 +13,19 @@
     "@mui/material": "^5.15.2",
     "@mui/styles": "^5.15.2",
     "clsx": "^1.0.4",
+    "firebase": "^12.19.0",
     "lodash.clonedeep": "^4.5.0",
     "react": "^17.0.2",
     "react-dom": "^17.0.2",
-    "react-scripts": "3.2.0"
+    "react-scripts": "^5.0.1",
+    "workbox-core": "^6.6.0",
+    "workbox-expiration": "^6.6.0",
+    "workbox-precaching": "^6.6.0",
+    "workbox-routing": "^6.6.0",
+    "workbox-strategies": "^6.6.0"
   },
   "scripts": {
-    "_rs": "NODE_OPTIONS=--openssl-legacy-provider react-scripts",
+    "_rs": "react-scripts",
     "start": "npm run _rs start",
     "build": "npm run _rs build",
     "test": "npm run _rs test",
